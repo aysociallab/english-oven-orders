@@ -1,0 +1,1936 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="theme-color" content="#1B2A4A" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="English Oven" />
+  <title>English Oven — Daily Order Portal</title>
+  <!-- Tailwind CSS -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- Google Font: Inter -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  <!-- SheetJS for .xlsx Excel Exports -->
+  <script src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js"></script>
+  <script>
+    tailwind.config = {
+      theme: {
+        extend: {
+          fontFamily: { sans: ['Inter', 'sans-serif'] },
+          colors: {
+            navy: { DEFAULT: '#1B2A4A', dark: '#121D35', light: '#283C66' },
+            tealbrand: { DEFAULT: '#2A6F7F', dark: '#1F5663', light: '#3A8B9E' },
+            slatebg: '#F3F6FA'
+          }
+        }
+      }
+    };
+  </script>
+  <style>
+    body {
+      font-family: 'Inter', sans-serif;
+      background-color: #F3F6FA;
+      -webkit-tap-highlight-color: transparent;
+      overflow-x: hidden;
+    }
+    .no-scrollbar::-webkit-scrollbar { display: none; }
+    .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+    input[type="number"]::-webkit-inner-spin-button,
+    input[type="number"]::-webkit-outer-spin-button {
+      -webkit-appearance: none;
+      margin: 0;
+    }
+    input[type="number"] { -moz-appearance: textfield; }
+  </style>
+</head>
+<body class="bg-slatebg text-slate-800 min-h-screen flex flex-col">
+
+  <!-- Global Loading Overlay -->
+  <div id="loadingOverlay" class="fixed inset-0 z-50 bg-navy flex flex-col items-center justify-center text-white px-6 transition-opacity duration-300">
+    <div class="w-16 h-16 rounded-2xl bg-tealbrand/30 border border-tealbrand/50 flex items-center justify-center mb-4 animate-pulse">
+      <svg class="w-9 h-9 text-amber-300" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+        <path stroke-linecap="round" stroke-linejoin="round" d="M12 6v6l4 2m6-2a10 10 0 11-20 0 10 10 0 0120 0z" />
+      </svg>
+    </div>
+    <h1 class="text-xl font-bold tracking-tight">English Oven</h1>
+    <p id="loadingText" class="text-sm text-slate-300 mt-1">Loading Daily Order Portal...</p>
+  </div>
+
+  <!-- Toast Notification -->
+  <div id="toast" class="fixed top-4 left-1/2 -translate-x-1/2 z-50 hidden max-w-[92vw] w-auto px-4 py-3 rounded-xl shadow-lg text-sm font-medium text-white flex items-center gap-2 transition-all">
+    <span id="toastMsg"></span>
+  </div>
+
+  <!-- Custom Modal Backdrop -->
+  <div id="modalBackdrop" class="fixed inset-0 z-50 bg-slate-900/60 hidden flex items-end sm:items-center justify-center p-0 sm:p-4">
+    <div id="modalContent" class="bg-white w-full sm:max-w-md rounded-t-2xl sm:rounded-2xl shadow-2xl max-h-[90vh] flex flex-col overflow-hidden">
+      <!-- Dynamic Modal Inner -->
+    </div>
+  </div>
+
+  <!-- Main App Container -->
+  <div id="app" class="flex-1 flex flex-col w-full max-w-2xl mx-auto"></div>
+
+  <!-- Application Script -->
+  <script type="module">
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+    import { getAuth, signInAnonymously, signInWithCustomToken } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+    import { getFirestore, doc, getDoc, setDoc, deleteDoc, onSnapshot, collection } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+    // =========================================================================
+    // 1. CONFIGURATION & GLOBAL STATE
+    // =========================================================================
+    const appId = typeof __app_id !== 'undefined' ? __app_id : 'english-oven-portal';
+    const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : null;
+    const LOCAL_STORE_KEY = 'english_oven_portal_data_v3';
+
+    let db = null;
+    let useFirebase = false;
+
+    const state = {
+      ready: false,
+      settings: {
+        companyName: "English Oven",
+        leaderName: "Mr. Anil Pilankar",
+        leaderEmail: "pilankaranil@gmail.com",
+        cutoffTime: "16:45",
+        allowEdits: true,
+        adminPin: "4545",
+        syncUrl: "",
+        syncEnabled: false
+      },
+      team: [],
+      distributors: [],
+      skus: [],
+      orders: [],
+
+      // Auth & Login UI State
+      session: null,       // { role: 'admin' | 'so', email, name, soId? }
+      loginStep: 'email',  // 'email' | 'setup_pin' | 'enter_pin'
+      pendingUser: null,   // { role, id?, name, email, pin }
+      loginEmail: '',
+      loginPin: '',
+      loginConfirmPin: '',
+      loginError: '',
+      showDirectory: false,
+      isSyncTesting: false,
+
+      // SO Portal State
+      selectedDistId: '',
+      soSearch: '',
+      soCategory: 'All',
+      draftQty: {},
+      isSaving: false,
+
+      // Admin Dashboard State
+      adminTab: 'tracker',   // 'tracker' | 'collated' | 'masters' | 'settings'
+      expandedSO: {},
+      collatedSearch: '',
+      collatedFilter: 'All', // 'All' | 'Ordered' | 'BelowTarget'
+      masterSubTab: 'skus'   // 'skus' | 'distributors' | 'team'
+    };
+
+    // =========================================================================
+    // 2. SEED DATA (Exact 31 SKUs, 4 SOs, 27 Allotted Distributors)
+    // =========================================================================
+    const SEED_SETTINGS = {
+      companyName: "English Oven",
+      leaderName: "Mr. Anil Pilankar",
+      leaderEmail: "pilankaranil@gmail.com",
+      cutoffTime: "16:45",
+      allowEdits: true,
+      adminPin: "4545",
+      syncUrl: "",
+      syncEnabled: false
+    };
+
+    const SEED_TEAM = [
+      { id: "prathamesh", name: "Prathamesh", email: "prathamesh@yourcompany.com", pin: "", active: true },
+      { id: "swapnil", name: "Swapnil", email: "swapnil@yourcompany.com", pin: "", active: true },
+      { id: "vikas", name: "Vikas", email: "vikas@yourcompany.com", pin: "1111", active: true },
+      { id: "varad", name: "Varad", email: "varadmanachekar777@gmail.com", pin: "2222", active: true }
+    ];
+
+    const SEED_DISTRIBUTORS = [
+      // Prathamesh (4)
+      { id: "dist-01", name: "C/O BIN SAEED Enterprises", soId: "prathamesh", active: true },
+      { id: "dist-02", name: "K.G.N. NASEEM MILK SUPPLIER", soId: "prathamesh", active: true },
+      { id: "dist-03", name: "OM SAI AGENCY", soId: "prathamesh", active: true },
+      { id: "dist-04", name: "Z K bread supliers", soId: "prathamesh", active: true },
+      // Swapnil (11)
+      { id: "dist-05", name: "Aarushi agency", soId: "swapnil", active: true },
+      { id: "dist-06", name: "ARFA Enterprises", soId: "swapnil", active: true },
+      { id: "dist-07", name: "ARIF AGENCY", soId: "swapnil", active: true },
+      { id: "dist-08", name: "ASIF AGENCY (ASIF SABIR KHAN)", soId: "swapnil", active: true },
+      { id: "dist-09", name: "ASLAM M KHAN", soId: "swapnil", active: true },
+      { id: "dist-10", name: "KAVYA TRADERS", soId: "swapnil", active: true },
+      { id: "dist-11", name: "M P SHELAR ICECREAM PARLOUR", soId: "swapnil", active: true },
+      { id: "dist-12", name: "Maurya Agency", soId: "swapnil", active: true },
+      { id: "dist-13", name: "MITANSHU BREAD SUPPLY", soId: "swapnil", active: true },
+      { id: "dist-14", name: "PANCHASHIL AGENCY", soId: "swapnil", active: true },
+      { id: "dist-15", name: "S.K. ENTERPRISES", soId: "swapnil", active: true },
+      // Vikas (8)
+      { id: "dist-16", name: "Adarsh coldrinks", soId: "vikas", active: true },
+      { id: "dist-17", name: "AKHTYAR AGENCY(MUMBRA)", soId: "vikas", active: true },
+      { id: "dist-18", name: "K G N SHOP", soId: "vikas", active: true },
+      { id: "dist-19", name: "MAHALAXMI SUPER MART", soId: "vikas", active: true },
+      { id: "dist-20", name: "N K ENTERPRISES (SABEEL KHAN)", soId: "vikas", active: true },
+      { id: "dist-21", name: "NASEEM ENTERPRISES", soId: "vikas", active: true },
+      { id: "dist-22", name: "OMKAR DOODH DAIRY", soId: "vikas", active: true },
+      { id: "dist-23", name: "Royal enterprises", soId: "vikas", active: true },
+      // Varad (4)
+      { id: "dist-24", name: "LAXMI AGENCY", soId: "varad", active: true },
+      { id: "dist-25", name: "M.K. ENTERPRISES (MR ZAFAR)", soId: "varad", active: true },
+      { id: "dist-26", name: "SHIV DATTA SAI AGENCY (VIPIN)", soId: "varad", active: true },
+      { id: "dist-27", name: "SIDDHIVINAYAK ENTERPRISES", soId: "varad", active: true }
+    ];
+
+    const SEED_SKUS = [
+      { id: "sku-01", code: "SKU-01", name: "BARREL BREAD", category: "Specialty & Artisanal", rate: 24.00, defaultTarget: 15, active: true },
+      { id: "sku-02", code: "SKU-02", name: "BREAKFAST BREAD [600 GM]", category: "White & Milk Breads", rate: 49.00, defaultTarget: 10, active: true },
+      { id: "sku-03", code: "SKU-03", name: "BROWN BREAD 200 GM", category: "Brown & Whole Wheat", rate: 22.80, defaultTarget: 35, active: true },
+      { id: "sku-04", code: "SKU-04", name: "BROWN BREAD 400GM", category: "Brown & Whole Wheat", rate: 42.20, defaultTarget: 20, active: true },
+      { id: "sku-05", code: "SKU-05", name: "BROWN PLUS BREAD 1 KG", category: "Brown & Whole Wheat", rate: 90.00, defaultTarget: 2, active: true },
+      { id: "sku-06", code: "SKU-06", name: "BURGER GLAZED BUN 120 GM", category: "Buns & Pav", rate: 16.56, defaultTarget: 120, active: true },
+      { id: "sku-07", code: "SKU-07", name: "BURGER GLAZED BUN 240 GM", category: "Buns & Pav", rate: 32.40, defaultTarget: 20, active: true },
+      { id: "sku-08", code: "SKU-08", name: "FRUIT BUN 2 PCS 100 GM", category: "Buns & Pav", rate: 14.70, defaultTarget: 15, active: true },
+      { id: "sku-09", code: "SKU-09", name: "GARLIC BREAD", category: "Specialty & Artisanal", rate: 26.50, defaultTarget: 12, active: true },
+      { id: "sku-10", code: "SKU-10", name: "JUMBO BREAD 2 KG", category: "White & Milk Breads", rate: 142.00, defaultTarget: 2, active: true },
+      { id: "sku-11", code: "SKU-11", name: "MILK BREAD 400GM", category: "White & Milk Breads", rate: 37.50, defaultTarget: 15, active: true },
+      { id: "sku-12", code: "SKU-12", name: "MULTI GRAIN BREAD 400 GM (NAM)", category: "Health & Zero Maida", rate: 50.30, defaultTarget: 12, active: true },
+      { id: "sku-13", code: "SKU-13", name: "NATURBAKED SUPER SEED BREAD 300 GM", category: "Health & Zero Maida", rate: 53.00, defaultTarget: 5, active: true },
+      { id: "sku-14", code: "SKU-14", name: "NATURBAKED WHOLE WHEAT BREAD 300 GM", category: "Health & Zero Maida", rate: 45.50, defaultTarget: 8, active: true },
+      { id: "sku-15", code: "SKU-15", name: 'PIZZA 6.5" (150 GM)', category: "Pizza Bases", rate: 24.50, defaultTarget: 60, active: true },
+      { id: "sku-16", code: "SKU-16", name: "PIZZA BASE 10 INCH", category: "Pizza Bases", rate: 32.50, defaultTarget: 3, active: true },
+      { id: "sku-17", code: "SKU-17", name: "PIZZA BASE 12 INCH", category: "Pizza Bases", rate: 44.00, defaultTarget: 2, active: true },
+      { id: "sku-18", code: "SKU-18", name: 'PIZZA BASE-LARGE 8"', category: "Pizza Bases", rate: 29.00, defaultTarget: 25, active: true },
+      { id: "sku-19", code: "SKU-19", name: "SANDWICH BREAD 200G", category: "White & Milk Breads", rate: 18.00, defaultTarget: 100, active: true },
+      { id: "sku-20", code: "SKU-20", name: "SANDWICH BREAD 400 GM", category: "White & Milk Breads", rate: 35.50, defaultTarget: 90, active: true },
+      { id: "sku-21", code: "SKU-21", name: "SEEDED BUN JUMBO (6 PCS)", category: "Buns & Pav", rate: 46.50, defaultTarget: 5, active: true },
+      { id: "sku-22", code: "SKU-22", name: "SEEDED GLAZED BUN 360 GM", category: "Buns & Pav", rate: 44.40, defaultTarget: 60, active: true },
+      { id: "sku-23", code: "SKU-23", name: "SPECIAL FRUIT BREAD 150 GM", category: "Specialty & Artisanal", rate: 19.00, defaultTarget: 10, active: true },
+      { id: "sku-24", code: "SKU-24", name: "SUB FOOTLONG BREAD", category: "Sub Breads", rate: 35.00, defaultTarget: 6, active: true },
+      { id: "sku-25", code: "SKU-25", name: "SUB MULTIGRAIN BREAD (160GM)", category: "Sub Breads", rate: 35.00, defaultTarget: 5, active: true },
+      { id: "sku-26", code: "SKU-26", name: "SUB OLIVE BREAD (160GM)", category: "Sub Breads", rate: 35.00, defaultTarget: 4, active: true },
+      { id: "sku-27", code: "SKU-27", name: "WHITE BREAD 1000 GM", category: "White & Milk Breads", rate: 69.50, defaultTarget: 12, active: true },
+      { id: "sku-28", code: "SKU-28", name: "WHITE BREAD 800 GM", category: "White & Milk Breads", rate: 67.50, defaultTarget: 6, active: true },
+      { id: "sku-29", code: "SKU-29", name: "WHOLE WHEAT BREAD 400 GM (NAM)", category: "Brown & Whole Wheat", rate: 45.20, defaultTarget: 25, active: true },
+      { id: "sku-30", code: "SKU-30", name: "ZERO MAIDA PAV BREAD 200GM", category: "Health & Zero Maida", rate: 28.80, defaultTarget: 10, active: true },
+      { id: "sku-31", code: "SKU-31", name: "ZERO MAIDA PIZZA 6 INCH", category: "Health & Zero Maida", rate: 28.00, defaultTarget: 10, active: true }
+    ];
+
+    // =========================================================================
+    // 3. UTILITIES (IST Date, Cutoff, Currency, HTML Escape, Modal & Toast)
+    // =========================================================================
+    function getISTDateString() {
+      const now = new Date();
+      const ist = new Date(now.toLocaleString('en-US', { timeZone: 'Asia/Kolkata' }));
+      const y = ist.getFullYear();
+      const m = String(ist.getMonth() + 1).padStart(2, '0');
+      const d = String(ist.getDate()).padStart(2, '0');
+      return `${y}-${m}-${d}`;
+    }
+
+    function getISTDisplayDate() {
+      const now = new Date();
+      return now.toLocaleDateString('en-IN', {
+        timeZone: 'Asia/Kolkata',
+        weekday: 'short',
+        day: '2-digit',
+        month: 'short',
+        year: 'numeric'
+      });
+    }
+
+    function getISTHHMM() {
+      const now = new Date();
+      const ist = new Date(now.toLocaleString('en-US', { timeZone: 'Asia/Kolkata' }));
+      return `${String(ist.getHours()).padStart(2, '0')}:${String(ist.getMinutes()).padStart(2, '0')}`;
+    }
+
+    function formatCutoff12h(hhmm) {
+      const parts = String(hhmm || '16:45').split(':');
+      let h = parseInt(parts[0], 10);
+      const m = parts[1] || '45';
+      if (isNaN(h)) h = 16;
+      const suffix = h >= 12 ? 'PM' : 'AM';
+      const h12 = h % 12 === 0 ? 12 : h % 12;
+      return `${h12}:${m} ${suffix}`;
+    }
+
+    function isOrdersLocked() {
+      if (!state.settings.allowEdits) return true;
+      return getISTHHMM() >= (state.settings.cutoffTime || '16:45');
+    }
+
+    function formatINR(num) {
+      const n = Math.round(Number(num) || 0);
+      return '₹' + n.toLocaleString('en-IN');
+    }
+
+    function escapeHtml(str) {
+      return String(str == null ? '' : str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    let toastTimer = null;
+    function showToast(msg, type = 'success') {
+      const el = document.getElementById('toast');
+      const msgEl = document.getElementById('toastMsg');
+      msgEl.textContent = msg;
+      el.classList.remove('hidden', 'bg-emerald-600', 'bg-red-600', 'bg-amber-600');
+      if (type === 'error') el.classList.add('bg-red-600');
+      else if (type === 'warn') el.classList.add('bg-amber-600');
+      else el.classList.add('bg-emerald-600');
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => el.classList.add('hidden'), 3600);
+    }
+
+    function openModal(html) {
+      document.getElementById('modalContent').innerHTML = html;
+      document.getElementById('modalBackdrop').classList.remove('hidden');
+    }
+
+    window.closeModal = function() {
+      document.getElementById('modalBackdrop').classList.add('hidden');
+    };
+
+    // =========================================================================
+    // 4. STORAGE LAYER (Firebase Firestore with Seamless localStorage Fallback)
+    // =========================================================================
+    function colRef(name) {
+      return collection(db, 'artifacts', appId, 'public', 'data', name);
+    }
+
+    function docRef(colName, docId) {
+      return doc(db, 'artifacts', appId, 'public', 'data', colName, docId);
+    }
+
+    function saveLocalSnapshot() {
+      try {
+        localStorage.setItem(LOCAL_STORE_KEY, JSON.stringify({
+          settings: state.settings,
+          team: state.team,
+          distributors: state.distributors,
+          skus: state.skus,
+          orders: state.orders
+        }));
+      } catch (err) {
+        console.warn('localStorage save skipped:', err);
+      }
+    }
+
+    function loadLocalSnapshot() {
+      try {
+        const raw = localStorage.getItem(LOCAL_STORE_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          state.settings = { ...SEED_SETTINGS, ...(parsed.settings || {}) };
+          state.team = Array.isArray(parsed.team) && parsed.team.length ? parsed.team : [...SEED_TEAM];
+          state.distributors = Array.isArray(parsed.distributors) && parsed.distributors.length ? parsed.distributors : [...SEED_DISTRIBUTORS];
+          state.skus = Array.isArray(parsed.skus) && parsed.skus.length ? parsed.skus : [...SEED_SKUS];
+          state.orders = Array.isArray(parsed.orders) ? parsed.orders : [];
+          return;
+        }
+      } catch (err) {
+        console.warn('localStorage load failed, using seed data:', err);
+      }
+      state.settings = { ...SEED_SETTINGS };
+      state.team = [...SEED_TEAM];
+      state.distributors = [...SEED_DISTRIBUTORS];
+      state.skus = [...SEED_SKUS];
+      state.orders = [];
+      saveLocalSnapshot();
+    }
+
+    async function persistDoc(colName, id, dataObj) {
+      if (useFirebase && db) {
+        await setDoc(docRef(colName, id), dataObj);
+      } else {
+        if (colName === 'settings') {
+          state.settings = { ...state.settings, ...dataObj };
+        } else {
+          const arr = state[colName];
+          const idx = arr.findIndex(item => item.id === id);
+          const record = { id, ...dataObj };
+          if (idx >= 0) arr[idx] = record;
+          else arr.push(record);
+        }
+        saveLocalSnapshot();
+        render();
+      }
+    }
+
+    async function removeDoc(colName, id) {
+      if (useFirebase && db) {
+        await deleteDoc(docRef(colName, id));
+      } else {
+        state[colName] = state[colName].filter(item => item.id !== id);
+        saveLocalSnapshot();
+        render();
+      }
+    }
+
+    async function initDataLayer() {
+      if (firebaseConfig && firebaseConfig.apiKey) {
+        try {
+          const fbApp = initializeApp(firebaseConfig);
+          const auth = getAuth(fbApp);
+          db = getFirestore(fbApp);
+
+          if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+            await signInWithCustomToken(auth, __initial_auth_token);
+          } else {
+            await signInAnonymously(auth);
+          }
+
+          useFirebase = true;
+
+          // Seed Firestore once if settings/config does not exist
+          const cfgSnap = await getDoc(docRef('settings', 'config'));
+          if (!cfgSnap.exists()) {
+            await setDoc(docRef('settings', 'config'), SEED_SETTINGS);
+            for (const t of SEED_TEAM) await setDoc(docRef('team', t.id), t);
+            for (const d of SEED_DISTRIBUTORS) await setDoc(docRef('distributors', d.id), d);
+            for (const s of SEED_SKUS) await setDoc(docRef('skus', s.id), s);
+          }
+
+          // Real-time listeners
+          onSnapshot(docRef('settings', 'config'), (snap) => {
+            if (snap.exists()) {
+              state.settings = { ...SEED_SETTINGS, ...snap.data() };
+              render();
+            }
+          });
+
+          onSnapshot(colRef('team'), (snap) => {
+            state.team = snap.docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => a.name.localeCompare(b.name));
+            render();
+          });
+
+          onSnapshot(colRef('distributors'), (snap) => {
+            state.distributors = snap.docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => a.name.localeCompare(b.name));
+            render();
+          });
+
+          onSnapshot(colRef('skus'), (snap) => {
+            state.skus = snap.docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => (a.code || '').localeCompare(b.code || ''));
+            render();
+          });
+
+          onSnapshot(colRef('orders'), (snap) => {
+            state.orders = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+            render();
+          });
+
+          finishLoading();
+          return;
+        } catch (err) {
+          console.warn('Firebase unavailable, falling back to local storage:', err);
+          useFirebase = false;
+        }
+      }
+
+      // Standalone / Preview Fallback
+      loadLocalSnapshot();
+      finishLoading();
+    }
+
+    function finishLoading() {
+      state.ready = true;
+      const overlay = document.getElementById('loadingOverlay');
+      if (overlay) {
+        overlay.classList.add('opacity-0');
+        setTimeout(() => overlay.classList.add('hidden'), 260);
+      }
+      render();
+    }
+
+    // =========================================================================
+    // 5. GOOGLE SHEETS APPS SCRIPT LIVE SYNC
+    // =========================================================================
+    function isCloudSyncActive() {
+      return !!(state.settings.syncEnabled && state.settings.syncUrl && state.settings.syncUrl.trim().startsWith('http'));
+    }
+
+    async function syncToGoogleSheets(payload) {
+      if (!isCloudSyncActive()) {
+        return { synced: false, mode: 'local' };
+      }
+      try {
+        const res = await fetch(state.settings.syncUrl.trim(), {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify(payload)
+        });
+        let data = {};
+        try { data = await res.json(); } catch (_) {}
+        return { synced: res.ok, mode: 'cloud', data };
+      } catch (err) {
+        console.warn('Google Sheets sync warning:', err);
+        return { synced: false, mode: 'cloud', error: err.message };
+      }
+    }
+
+    // =========================================================================
+    // 6. AUTHENTICATION: EMAIL + 4-DIGIT PIN SETUP / LOGIN / FORGOT / CHANGE
+    // =========================================================================
+    window.handleEmailContinue = function(e) {
+      if (e && e.preventDefault) e.preventDefault();
+      const email = state.loginEmail.trim().toLowerCase();
+      state.loginError = '';
+      state.loginPin = '';
+      state.loginConfirmPin = '';
+
+      if (!email) {
+        state.loginError = 'Please enter your registered email address.';
+        render();
+        return;
+      }
+
+      const leaderEmail = (state.settings.leaderEmail || '').trim().toLowerCase();
+      if (email === leaderEmail) {
+        const pin = String(state.settings.adminPin || '').trim();
+        state.pendingUser = {
+          role: 'admin',
+          name: state.settings.leaderName || 'Admin Manager',
+          email: state.settings.leaderEmail,
+          pin
+        };
+        state.loginStep = pin ? 'enter_pin' : 'setup_pin';
+        render();
+        return;
+      }
+
+      const so = state.team.find(t => (t.email || '').trim().toLowerCase() === email && t.active !== false);
+      if (so) {
+        const pin = String(so.pin || '').trim();
+        state.pendingUser = {
+          role: 'so',
+          id: so.id,
+          name: so.name,
+          email: so.email,
+          pin
+        };
+        state.loginStep = pin ? 'enter_pin' : 'setup_pin';
+        render();
+        return;
+      }
+
+      state.loginError = 'Email not found or account is inactive. Contact Admin.';
+      render();
+    };
+
+    window.handlePinSetupSubmit = async function(e) {
+      e.preventDefault();
+      if (!state.pendingUser) return;
+      const p1 = state.loginPin.trim();
+      const p2 = state.loginConfirmPin.trim();
+      state.loginError = '';
+
+      if (!/^\d{4}$/.test(p1)) {
+        state.loginError = 'PIN must be exactly 4 numeric digits.';
+        render();
+        return;
+      }
+      if (p1 !== p2) {
+        state.loginError = 'PINs do not match. Please re-enter.';
+        render();
+        return;
+      }
+
+      try {
+        if (state.pendingUser.role === 'admin') {
+          await persistDoc('settings', 'config', { ...state.settings, adminPin: p1 });
+        } else {
+          const existing = state.team.find(t => t.id === state.pendingUser.id);
+          await persistDoc('team', state.pendingUser.id, { ...existing, pin: p1 });
+        }
+
+        await syncToGoogleSheets({
+          action: 'updatePin',
+          role: state.pendingUser.role,
+          email: state.pendingUser.email,
+          pin: p1
+        });
+
+        completeLogin(state.pendingUser);
+        showToast('4-Digit PIN set! Welcome, ' + state.session.name);
+      } catch (err) {
+        console.error('PIN setup error:', err);
+        state.loginError = 'Could not save PIN. Please try again.';
+        render();
+      }
+    };
+
+    window.handlePinLoginSubmit = function(e) {
+      e.preventDefault();
+      if (!state.pendingUser) return;
+      state.loginError = '';
+
+      let currentPin = state.pendingUser.pin;
+      if (state.pendingUser.role === 'admin') {
+        currentPin = String(state.settings.adminPin || '').trim();
+      } else {
+        const latestSO = state.team.find(t => t.id === state.pendingUser.id);
+        currentPin = latestSO ? String(latestSO.pin || '').trim() : currentPin;
+      }
+
+      if (state.loginPin.trim() !== currentPin) {
+        state.loginError = 'Incorrect 4-digit PIN. Please try again.';
+        render();
+        return;
+      }
+
+      completeLogin(state.pendingUser);
+      showToast('Welcome back, ' + state.session.name);
+    };
+
+    function completeLogin(user) {
+      state.session = {
+        role: user.role,
+        email: user.email,
+        name: user.name,
+        soId: user.role === 'so' ? user.id : undefined
+      };
+      state.loginStep = 'email';
+      state.pendingUser = null;
+      state.loginPin = '';
+      state.loginConfirmPin = '';
+      state.loginError = '';
+      state.selectedDistId = '';
+      state.draftQty = {};
+      state.soSearch = '';
+      state.soCategory = 'All';
+      render();
+    }
+
+    window.backToEmailStep = function() {
+      state.loginStep = 'email';
+      state.pendingUser = null;
+      state.loginPin = '';
+      state.loginConfirmPin = '';
+      state.loginError = '';
+      render();
+    };
+
+    window.quickFillLogin = function(email) {
+      state.loginEmail = email;
+      state.loginError = '';
+      window.handleEmailContinue({ preventDefault: () => {} });
+    };
+
+    window.openForgotPinModal = function() {
+      if (!state.pendingUser) return;
+      const email = state.pendingUser.email;
+      openModal(`
+        <div class="px-5 py-4 bg-navy text-white flex items-center justify-between">
+          <h3 class="font-bold text-base">Forgot 4-Digit PIN?</h3>
+          <button type="button" onclick="closeModal()" class="text-slate-300 hover:text-white p-1">✕</button>
+        </div>
+        <div class="p-5 space-y-4">
+          <p class="text-sm text-slate-600">We will share your existing 4-digit PIN to your registered email address:</p>
+          <div class="px-3.5 py-2.5 rounded-xl bg-slate-100 text-sm font-bold text-navy break-all">${escapeHtml(email)}</div>
+          <div class="flex items-center justify-end gap-2 pt-2">
+            <button type="button" onclick="closeModal()" class="px-4 py-2.5 rounded-xl text-sm font-semibold text-slate-600 bg-slate-100">Cancel</button>
+            <button type="button" onclick="executeForgotPin()" class="px-5 py-2.5 rounded-xl text-sm font-semibold text-white bg-tealbrand hover:bg-tealbrand-dark">Send PIN to Email</button>
+          </div>
+        </div>
+      `);
+    };
+
+    window.executeForgotPin = async function() {
+      if (!state.pendingUser) return;
+      const email = state.pendingUser.email;
+      let existingPin = state.pendingUser.pin;
+      if (state.pendingUser.role === 'admin') {
+        existingPin = String(state.settings.adminPin || '').trim();
+      } else {
+        const so = state.team.find(t => t.id === state.pendingUser.id);
+        if (so) existingPin = String(so.pin || '').trim();
+      }
+
+      if (isCloudSyncActive()) {
+        const res = await syncToGoogleSheets({ action: 'forgotPin', email });
+        openModal(`
+          <div class="p-6 text-center space-y-3">
+            <div class="w-12 h-12 rounded-full bg-emerald-100 text-emerald-600 flex items-center justify-center mx-auto text-xl">✉️</div>
+            <h3 class="font-bold text-navy text-base">PIN Recovery Sent</h3>
+            <p class="text-xs text-slate-600">A request was sent via Google Sheets Sync to email your existing PIN to <strong>${escapeHtml(email)}</strong>.</p>
+            ${!res.synced ? '<p class="text-[11px] text-amber-700 bg-amber-50 p-2 rounded-lg">Note: Sync endpoint did not confirm JSON response. Verify your Apps Script doPost(e) deployment.</p>' : ''}
+            <button type="button" onclick="closeModal()" class="w-full py-2.5 rounded-xl bg-navy text-white text-sm font-bold mt-2">Done</button>
+          </div>
+        `);
+      } else {
+        openModal(`
+          <div class="p-6 text-center space-y-3">
+            <div class="w-12 h-12 rounded-full bg-teal-100 text-tealbrand flex items-center justify-center mx-auto text-xl">✉️</div>
+            <h3 class="font-bold text-navy text-base">PIN Dispatched (Preview / Local Mode)</h3>
+            <p class="text-xs text-slate-600">Simulated email sent to <strong>${escapeHtml(email)}</strong>. Enable Google Sheets Sync in Admin Settings for live Gmail delivery.</p>
+            <div class="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900">
+              <div class="text-[10px] font-bold uppercase tracking-wider text-amber-700">Preview Email Content</div>
+              <div class="text-sm font-extrabold mt-1">Your Existing PIN: <span class="tracking-widest text-navy">${escapeHtml(existingPin)}</span></div>
+            </div>
+            <button type="button" onclick="closeModal()" class="w-full py-2.5 rounded-xl bg-navy text-white text-sm font-bold mt-2">Got It</button>
+          </div>
+        `);
+      }
+    };
+
+    window.openSOChangePinModal = function() {
+      openModal(`
+        <div class="px-5 py-4 bg-navy text-white flex items-center justify-between">
+          <h3 class="font-bold text-base">Change My 4-Digit PIN</h3>
+          <button type="button" onclick="closeModal()" class="text-slate-300 hover:text-white p-1">✕</button>
+        </div>
+        <form onsubmit="submitChangePin(event, 'so')" class="p-5 space-y-4">
+          <div>
+            <label class="block text-xs font-semibold text-slate-600 mb-1">Current 4-Digit PIN</label>
+            <input name="currentPin" type="password" inputmode="numeric" maxlength="4" required placeholder="••••" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-center text-base font-bold tracking-[0.4em] outline-none focus:ring-2 focus:ring-tealbrand" />
+          </div>
+          <div>
+            <label class="block text-xs font-semibold text-slate-600 mb-1">New 4-Digit PIN</label>
+            <input name="newPin" type="password" inputmode="numeric" maxlength="4" required placeholder="••••" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-center text-base font-bold tracking-[0.4em] outline-none focus:ring-2 focus:ring-tealbrand" />
+          </div>
+          <div>
+            <label class="block text-xs font-semibold text-slate-600 mb-1">Confirm New PIN</label>
+            <input name="confirmPin" type="password" inputmode="numeric" maxlength="4" required placeholder="••••" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-center text-base font-bold tracking-[0.4em] outline-none focus:ring-2 focus:ring-tealbrand" />
+          </div>
+          <div class="flex items-center justify-end gap-2 pt-2">
+            <button type="button" onclick="closeModal()" class="px-4 py-2.5 rounded-xl text-sm font-semibold text-slate-600 bg-slate-100">Cancel</button>
+            <button type="submit" class="px-5 py-2.5 rounded-xl text-sm font-semibold text-white bg-tealbrand hover:bg-tealbrand-dark">Update PIN</button>
+          </div>
+        </form>
+      `);
+    };
+
+    window.submitChangePin = async function(e, role) {
+      e.preventDefault();
+      if (!state.session) return;
+      const f = e.target;
+      const cur = f.currentPin.value.trim();
+      const nw = f.newPin.value.trim();
+      const cnf = f.confirmPin.value.trim();
+
+      if (!/^\d{4}$/.test(nw)) {
+        showToast('New PIN must be exactly 4 numeric digits.', 'error');
+        return;
+      }
+      if (nw !== cnf) {
+        showToast('New PIN and confirmation do not match.', 'error');
+        return;
+      }
+
+      try {
+        if (role === 'admin') {
+          if (cur !== String(state.settings.adminPin || '').trim()) {
+            showToast('Current Admin PIN is incorrect.', 'error');
+            return;
+          }
+          await persistDoc('settings', 'config', { ...state.settings, adminPin: nw });
+          await syncToGoogleSheets({ action: 'updatePin', role: 'admin', email: state.session.email, pin: nw });
+          f.reset();
+          showToast('Admin PIN updated successfully!');
+        } else {
+          const so = state.team.find(t => t.id === state.session.soId);
+          if (!so || cur !== String(so.pin || '').trim()) {
+            showToast('Current PIN is incorrect.', 'error');
+            return;
+          }
+          await persistDoc('team', so.id, { ...so, pin: nw });
+          await syncToGoogleSheets({ action: 'updatePin', role: 'so', email: so.email, pin: nw });
+          closeModal();
+          showToast('Your PIN has been updated!');
+        }
+      } catch (err) {
+        showToast('Failed to update PIN.', 'error');
+      }
+    };
+
+    window.resetMemberPin = async function(soId) {
+      const so = state.team.find(t => t.id === soId);
+      if (!so) return;
+      try {
+        await persistDoc('team', so.id, { ...so, pin: '' });
+        await syncToGoogleSheets({ action: 'updatePin', role: 'so', email: so.email, pin: '' });
+        showToast(`${so.name}'s PIN reset — will create new PIN on next login`, 'warn');
+      } catch (err) {
+        showToast('Failed to reset PIN', 'error');
+      }
+    };
+
+    window.handleSignOut = function() {
+      state.session = null;
+      state.loginStep = 'email';
+      state.pendingUser = null;
+      state.loginPin = '';
+      state.loginConfirmPin = '';
+      state.loginError = '';
+      state.selectedDistId = '';
+      state.draftQty = {};
+      showToast('Signed out successfully', 'warn');
+      render();
+    };
+
+    // =========================================================================
+    // 7. SALES OFFICER ORDER ENTRY ACTIONS
+    // =========================================================================
+    function getTodayOrders() {
+      const today = getISTDateString();
+      return state.orders.filter(o => o.date === today);
+    }
+
+    window.selectDistributor = function(distId) {
+      state.selectedDistId = distId;
+      state.draftQty = {};
+      if (distId && state.session) {
+        const today = getISTDateString();
+        const existing = state.orders.find(o => o.date === today && o.soId === state.session.soId && o.distId === distId);
+        if (existing && existing.items) {
+          state.draftQty = { ...existing.items };
+        }
+      }
+      render();
+    };
+
+    window.adjustQty = function(skuId, delta) {
+      if (isOrdersLocked()) return;
+      const cur = Math.max(0, parseInt(state.draftQty[skuId] || 0, 10));
+      const next = Math.max(0, cur + delta);
+      if (next === 0) delete state.draftQty[skuId];
+      else state.draftQty[skuId] = next;
+      updateQtyDomOnly(skuId, next);
+    };
+
+    window.setQtyDirect = function(skuId, rawVal) {
+      if (isOrdersLocked()) return;
+      const clean = Math.max(0, parseInt(rawVal || 0, 10) || 0);
+      if (clean === 0) delete state.draftQty[skuId];
+      else state.draftQty[skuId] = clean;
+      updateQtyDomOnly(skuId, clean);
+    };
+
+    function updateQtyDomOnly(skuId, val) {
+      const inputEl = document.getElementById('qty_' + skuId);
+      if (inputEl && document.activeElement !== inputEl) {
+        inputEl.value = val > 0 ? val : '';
+      }
+      const cardEl = document.getElementById('card_' + skuId);
+      const sku = state.skus.find(s => s.id === skuId);
+      const tgt = sku ? (Number(sku.defaultTarget) || 0) : 0;
+      const met = tgt > 0 && val >= tgt;
+      if (cardEl) {
+        cardEl.classList.toggle('border-l-4', val > 0);
+        cardEl.classList.toggle('border-l-tealbrand', val > 0 && !met);
+        cardEl.classList.toggle('border-l-emerald-500', met);
+      }
+      const pill = document.getElementById('tgt_' + skuId);
+      if (pill) {
+        pill.className = 'px-2 py-0.5 rounded-full text-[10px] font-bold ' +
+          (met ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-800');
+      }
+      refreshSOFooterTotals();
+    }
+
+    function computeDraftTotals() {
+      let skuCount = 0;
+      let totalQty = 0;
+      let totalValue = 0;
+      for (const sku of state.skus) {
+        if (sku.active === false) continue;
+        const q = Number(state.draftQty[sku.id]) || 0;
+        if (q > 0) {
+          skuCount++;
+          totalQty += q;
+          totalValue += q * (Number(sku.rate) || 0);
+        }
+      }
+      return { skuCount, totalQty, totalValue: Math.round(totalValue * 100) / 100 };
+    }
+
+    function refreshSOFooterTotals() {
+      const t = computeDraftTotals();
+      const sEl = document.getElementById('soFooterSkus');
+      const vEl = document.getElementById('soFooterTotals');
+      if (sEl) sEl.textContent = `${t.skuCount} SKUs selected`;
+      if (vEl) vEl.textContent = `${t.totalQty.toLocaleString('en-IN')} units • ${formatINR(t.totalValue)}`;
+    }
+
+    window.saveDistributorOrder = async function() {
+      if (!state.session || !state.selectedDistId || isOrdersLocked() || state.isSaving) return;
+      const dist = state.distributors.find(d => d.id === state.selectedDistId);
+      if (!dist) return;
+
+      state.isSaving = true;
+      render();
+
+      try {
+        const today = getISTDateString();
+        const orderId = `${today}__${state.session.soId}__${dist.id}`;
+        const cleanItems = {};
+        let totalQty = 0;
+        let totalValue = 0;
+
+        for (const sku of state.skus) {
+          if (sku.active === false) continue;
+          const q = Math.max(0, Math.round(Number(state.draftQty[sku.id]) || 0));
+          if (q > 0) {
+            cleanItems[sku.id] = q;
+            totalQty += q;
+            totalValue += q * (Number(sku.rate) || 0);
+          }
+        }
+
+        const payload = {
+          date: today,
+          soId: state.session.soId,
+          soName: state.session.name,
+          distId: dist.id,
+          distName: dist.name,
+          items: cleanItems,
+          totalQty,
+          totalValue: Math.round(totalValue * 100) / 100,
+          updatedAt: new Date().toISOString()
+        };
+
+        await persistDoc('orders', orderId, payload);
+
+        await syncToGoogleSheets({
+          action: 'saveOrder',
+          date: today,
+          soId: state.session.soId,
+          soName: state.session.name,
+          distId: dist.id,
+          distName: dist.name,
+          items: cleanItems
+        });
+
+        showToast(`Saved ${dist.name}: ${totalQty} units (${formatINR(totalValue)})`);
+      } catch (err) {
+        console.error('Save order error:', err);
+        showToast('Failed to save order. Please try again.', 'error');
+      } finally {
+        state.isSaving = false;
+        render();
+      }
+    };
+
+    // =========================================================================
+    // 8. EXCEL (.xlsx) EXPORTS (SO Individual & Admin Master Collated)
+    // =========================================================================
+    window.exportSOExcel = function() {
+      if (!state.session || typeof XLSX === 'undefined') {
+        showToast('Excel exporter not ready.', 'error');
+        return;
+      }
+      const today = getISTDateString();
+      const soId = state.session.soId;
+      const myDists = state.distributors.filter(d => d.soId === soId && d.active !== false);
+      const activeSkus = state.skus.filter(s => s.active !== false);
+      const todayOrders = getTodayOrders().filter(o => o.soId === soId);
+
+      const header = ['SKU Code', 'Product Name', 'Rate (₹)', ...myDists.map(d => d.name), 'SO Total Vol', 'Total Value (₹)'];
+      const rows = [header];
+      let grandVol = 0;
+      let grandVal = 0;
+
+      for (const sku of activeSkus) {
+        const distQtys = myDists.map(d => {
+          const ord = todayOrders.find(o => o.distId === d.id);
+          return ord && ord.items ? (Number(ord.items[sku.id]) || 0) : 0;
+        });
+        const soVol = distQtys.reduce((a, b) => a + b, 0);
+        const soVal = Math.round(soVol * (Number(sku.rate) || 0) * 100) / 100;
+        grandVol += soVol;
+        grandVal += soVal;
+        rows.push([sku.code, sku.name, Number(sku.rate) || 0, ...distQtys, soVol, soVal]);
+      }
+
+      const distTotals = myDists.map(d => {
+        const ord = todayOrders.find(o => o.distId === d.id);
+        return ord ? (Number(ord.totalQty) || 0) : 0;
+      });
+      rows.push(['TOTAL', `${state.session.name} Daily Total`, '', ...distTotals, grandVol, Math.round(grandVal * 100) / 100]);
+
+      const wb = XLSX.utils.book_new();
+      const ws = XLSX.utils.aoa_to_sheet(rows);
+      XLSX.utils.book_append_sheet(wb, ws, state.session.name.slice(0, 30));
+      XLSX.writeFile(wb, `${state.session.name}_Daily_Orders_${today}.xlsx`);
+      showToast('Downloaded your today\'s Excel sheet!');
+    };
+
+    window.exportAdminMasterExcel = function() {
+      if (typeof XLSX === 'undefined') {
+        showToast('Excel exporter not ready.', 'error');
+        return;
+      }
+      const today = getISTDateString();
+      const activeSOs = state.team.filter(t => t.active !== false);
+      const activeSkus = state.skus.filter(s => s.active !== false);
+      const todayOrders = getTodayOrders();
+
+      const wb = XLSX.utils.book_new();
+
+      // Sheet 1: Daily Master Summary
+      const mHeader = ['SKU Code', 'Product Name', 'Category', 'Rate (₹)', ...activeSOs.map(s => s.name), 'COLLECTIVE VOL', 'DAILY TARGET', '% ACHIEVED', 'COLLECTIVE VALUE (₹)'];
+      const mRows = [mHeader];
+      let totVol = 0, totTgt = 0, totVal = 0;
+
+      for (const sku of activeSkus) {
+        const soQtys = activeSOs.map(so => {
+          return todayOrders
+            .filter(o => o.soId === so.id)
+            .reduce((sum, o) => sum + (o.items ? (Number(o.items[sku.id]) || 0) : 0), 0);
+        });
+        const cVol = soQtys.reduce((a, b) => a + b, 0);
+        const cTgt = (Number(sku.defaultTarget) || 0) * Math.max(1, activeSOs.length);
+        const pct = cTgt > 0 ? Math.round((cVol / cTgt) * 1000) / 10 + '%' : '-';
+        const cVal = Math.round(cVol * (Number(sku.rate) || 0) * 100) / 100;
+        totVol += cVol; totTgt += cTgt; totVal += cVal;
+        mRows.push([sku.code, sku.name, sku.category, Number(sku.rate) || 0, ...soQtys, cVol, cTgt, pct, cVal]);
+      }
+
+      const soGrand = activeSOs.map(so => todayOrders.filter(o => o.soId === so.id).reduce((s, o) => s + (Number(o.totalQty) || 0), 0));
+      const overallPct = totTgt > 0 ? Math.round((totVol / totTgt) * 1000) / 10 + '%' : '-';
+      mRows.push(['GRAND TOTAL', 'All Active SKUs', '', '', ...soGrand, totVol, totTgt, overallPct, Math.round(totVal * 100) / 100]);
+
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(mRows), 'Daily Master Summary');
+
+      // Individual SO Tabs
+      for (const so of activeSOs) {
+        const dists = state.distributors.filter(d => d.soId === so.id && d.active !== false);
+        const soOrders = todayOrders.filter(o => o.soId === so.id);
+        const sHdr = ['SKU Code', 'Product Name', 'Rate (₹)', ...dists.map(d => d.name), 'SO Total Vol', 'Total Value (₹)'];
+        const sRows = [sHdr];
+        for (const sku of activeSkus) {
+          const dQtys = dists.map(d => {
+            const ord = soOrders.find(o => o.distId === d.id);
+            return ord && ord.items ? (Number(ord.items[sku.id]) || 0) : 0;
+          });
+          const sVol = dQtys.reduce((a, b) => a + b, 0);
+          sRows.push([sku.code, sku.name, Number(sku.rate) || 0, ...dQtys, sVol, Math.round(sVol * (Number(sku.rate) || 0) * 100) / 100]);
+        }
+        XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(sRows), so.name.slice(0, 30));
+      }
+
+      XLSX.writeFile(wb, `English_Oven_Master_Collated_${today}.xlsx`);
+      showToast('Master Collated Excel (.xlsx) downloaded!');
+    };
+
+    // =========================================================================
+    // 9. ADMIN ACTIONS (LOCK, SETTINGS, SYNC, CRUD MASTERS)
+    // =========================================================================
+    window.toggleAdminFreeze = async function() {
+      const nextAllow = !state.settings.allowEdits;
+      try {
+        await persistDoc('settings', 'config', { ...state.settings, allowEdits: nextAllow });
+        showToast(nextAllow ? 'Order submissions re-opened!' : 'Order submissions frozen by Admin', nextAllow ? 'success' : 'warn');
+      } catch (err) {
+        showToast('Failed to toggle freeze status', 'error');
+      }
+    };
+
+    window.saveAdminSettings = async function(e) {
+      e.preventDefault();
+      const form = e.target;
+      const updated = {
+        ...state.settings,
+        companyName: form.companyName.value.trim() || 'English Oven',
+        leaderName: form.leaderName.value.trim() || 'Admin Manager',
+        leaderEmail: form.leaderEmail.value.trim().toLowerCase(),
+        cutoffTime: form.cutoffTime.value.trim() || '16:45',
+        allowEdits: form.allowEdits.checked
+      };
+      try {
+        await persistDoc('settings', 'config', updated);
+        showToast('System settings saved!');
+      } catch (err) {
+        showToast('Error saving settings', 'error');
+      }
+    };
+
+    window.saveSyncSettings = async function(e) {
+      e.preventDefault();
+      const f = e.target;
+      const updated = {
+        ...state.settings,
+        syncUrl: f.syncUrl.value.trim(),
+        syncEnabled: f.syncEnabled.checked
+      };
+      try {
+        await persistDoc('settings', 'config', updated);
+        showToast(updated.syncEnabled ? 'Google Sheets Live Sync enabled!' : 'Sync config saved (Local Mode)');
+      } catch (err) {
+        showToast('Error saving sync config', 'error');
+      }
+    };
+
+    window.testSyncConnection = async function() {
+      if (!state.settings.syncUrl || !state.settings.syncUrl.trim().startsWith('http')) {
+        showToast('Paste a valid Apps Script /exec URL and save first.', 'warn');
+        return;
+      }
+      state.isSyncTesting = true;
+      render();
+      try {
+        const res = await fetch(state.settings.syncUrl.trim(), {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify({ action: 'ping' })
+        });
+        if (res.ok) showToast('Connection successful! Apps Script endpoint reached.');
+        else showToast('Endpoint responded with status ' + res.status, 'warn');
+      } catch (err) {
+        showToast('Connection failed: ' + err.message, 'error');
+      } finally {
+        state.isSyncTesting = false;
+        render();
+      }
+    };
+
+    // --- SKU Modal CRUD ---
+    window.openSkuModal = function(skuId) {
+      const sku = skuId ? state.skus.find(s => s.id === skuId) : null;
+      openModal(`
+        <div class="px-5 py-4 bg-navy text-white flex items-center justify-between">
+          <h3 class="font-bold text-base">${sku ? 'Edit SKU' : 'Add New SKU'}</h3>
+          <button type="button" onclick="closeModal()" class="text-slate-300 hover:text-white p-1">✕</button>
+        </div>
+        <form onsubmit="saveSkuModal(event, '${sku ? sku.id : ''}')" class="p-5 space-y-3 overflow-y-auto">
+          <div class="grid grid-cols-2 gap-3">
+            <div>
+              <label class="block text-xs font-semibold text-slate-600 mb-1">SKU Code</label>
+              <input name="code" required value="${escapeHtml(sku ? sku.code : 'SKU-' + String(state.skus.length + 1).padStart(2, '0'))}" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm" />
+            </div>
+            <div>
+              <label class="block text-xs font-semibold text-slate-600 mb-1">Unit Rate (₹)</label>
+              <input name="rate" type="number" step="0.01" min="0" required value="${sku ? sku.rate : ''}" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm" />
+            </div>
+          </div>
+          <div>
+            <label class="block text-xs font-semibold text-slate-600 mb-1">Product Name</label>
+            <input name="name" required value="${escapeHtml(sku ? sku.name : '')}" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm" />
+          </div>
+          <div class="grid grid-cols-2 gap-3">
+            <div>
+              <label class="block text-xs font-semibold text-slate-600 mb-1">Category</label>
+              <input name="category" required value="${escapeHtml(sku ? sku.category : 'White & Milk Breads')}" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm" />
+            </div>
+            <div>
+              <label class="block text-xs font-semibold text-slate-600 mb-1">Default Daily Target</label>
+              <input name="defaultTarget" type="number" min="0" required value="${sku ? (sku.defaultTarget || 0) : 10}" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm" />
+            </div>
+          </div>
+          <label class="flex items-center gap-2 pt-1">
+            <input name="active" type="checkbox" ${!sku || sku.active !== false ? 'checked' : ''} class="w-4 h-4 rounded" />
+            <span class="text-xs font-semibold text-slate-700">Active (visible in mobile app)</span>
+          </label>
+          <div class="flex justify-end gap-2 pt-2">
+            <button type="button" onclick="closeModal()" class="px-4 py-2 rounded-xl bg-slate-100 text-slate-600 text-xs font-bold">Cancel</button>
+            <button type="submit" class="px-5 py-2 rounded-xl bg-tealbrand text-white text-xs font-bold">Save SKU</button>
+          </div>
+        </form>
+      `);
+    };
+
+    window.saveSkuModal = async function(e, existingId) {
+      e.preventDefault();
+      const f = e.target;
+      const id = existingId || ('sku_' + Date.now());
+      try {
+        await persistDoc('skus', id, {
+          code: f.code.value.trim(),
+          name: f.name.value.trim(),
+          category: f.category.value.trim() || 'General',
+          rate: parseFloat(f.rate.value) || 0,
+          defaultTarget: parseInt(f.defaultTarget.value, 10) || 0,
+          active: f.active.checked
+        });
+        closeModal();
+        showToast(existingId ? 'SKU updated' : 'SKU added');
+      } catch (err) {
+        showToast('Failed to save SKU', 'error');
+      }
+    };
+
+    // --- Distributor Modal CRUD ---
+    window.openDistModal = function(distId) {
+      const dist = distId ? state.distributors.find(d => d.id === distId) : null;
+      const soOpts = state.team.map(t => `<option value="${t.id}" ${dist && dist.soId === t.id ? 'selected' : ''}>${escapeHtml(t.name)}</option>`).join('');
+      openModal(`
+        <div class="px-5 py-4 bg-navy text-white flex items-center justify-between">
+          <h3 class="font-bold text-base">${dist ? 'Edit Distributor' : 'Add New Distributor'}</h3>
+          <button type="button" onclick="closeModal()" class="text-slate-300 hover:text-white p-1">✕</button>
+        </div>
+        <form onsubmit="saveDistModal(event, '${dist ? dist.id : ''}')" class="p-5 space-y-3">
+          <div>
+            <label class="block text-xs font-semibold text-slate-600 mb-1">Distributor Name</label>
+            <input name="name" required value="${escapeHtml(dist ? dist.name : '')}" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm" />
+          </div>
+          <div>
+            <label class="block text-xs font-semibold text-slate-600 mb-1">Allotted Sales Officer</label>
+            <select name="soId" required class="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm bg-white">${soOpts}</select>
+          </div>
+          <label class="flex items-center gap-2 pt-1">
+            <input name="active" type="checkbox" ${!dist || dist.active !== false ? 'checked' : ''} class="w-4 h-4 rounded" />
+            <span class="text-xs font-semibold text-slate-700">Active</span>
+          </label>
+          <div class="flex justify-end gap-2 pt-2">
+            <button type="button" onclick="closeModal()" class="px-4 py-2 rounded-xl bg-slate-100 text-slate-600 text-xs font-bold">Cancel</button>
+            <button type="submit" class="px-5 py-2 rounded-xl bg-tealbrand text-white text-xs font-bold">Save Distributor</button>
+          </div>
+        </form>
+      `);
+    };
+
+    window.saveDistModal = async function(e, existingId) {
+      e.preventDefault();
+      const f = e.target;
+      const id = existingId || ('dist_' + Date.now());
+      try {
+        await persistDoc('distributors', id, {
+          name: f.name.value.trim(),
+          soId: f.soId.value,
+          active: f.active.checked
+        });
+        closeModal();
+        showToast(existingId ? 'Distributor updated' : 'Distributor added');
+      } catch (err) {
+        showToast('Failed to save distributor', 'error');
+      }
+    };
+
+    // --- Team Member Modal CRUD ---
+    window.openTeamModal = function(soId) {
+      const m = soId ? state.team.find(t => t.id === soId) : null;
+      openModal(`
+        <div class="px-5 py-4 bg-navy text-white flex items-center justify-between">
+          <h3 class="font-bold text-base">${m ? 'Edit Team Member' : 'Add Sales Officer'}</h3>
+          <button type="button" onclick="closeModal()" class="text-slate-300 hover:text-white p-1">✕</button>
+        </div>
+        <form onsubmit="saveTeamModal(event, '${m ? m.id : ''}')" class="p-5 space-y-3">
+          <div>
+            <label class="block text-xs font-semibold text-slate-600 mb-1">Full Name</label>
+            <input name="name" required value="${escapeHtml(m ? m.name : '')}" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm" />
+          </div>
+          <div>
+            <label class="block text-xs font-semibold text-slate-600 mb-1">Login Email Address</label>
+            <input name="email" type="email" required value="${escapeHtml(m ? m.email : '')}" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm" />
+          </div>
+          <label class="flex items-center gap-2 pt-1">
+            <input name="active" type="checkbox" ${!m || m.active !== false ? 'checked' : ''} class="w-4 h-4 rounded" />
+            <span class="text-xs font-semibold text-slate-700">Active (can log in)</span>
+          </label>
+          <div class="flex justify-end gap-2 pt-2">
+            <button type="button" onclick="closeModal()" class="px-4 py-2 rounded-xl bg-slate-100 text-slate-600 text-xs font-bold">Cancel</button>
+            <button type="submit" class="px-5 py-2 rounded-xl bg-tealbrand text-white text-xs font-bold">Save Member</button>
+          </div>
+        </form>
+      `);
+    };
+
+    window.saveTeamModal = async function(e, existingId) {
+      e.preventDefault();
+      const f = e.target;
+      const name = f.name.value.trim();
+      const id = existingId || name.toLowerCase().replace(/[^a-z0-9]/g, '') || ('so_' + Date.now());
+      const existing = existingId ? state.team.find(t => t.id === existingId) : null;
+      try {
+        await persistDoc('team', id, {
+          name,
+          email: f.email.value.trim().toLowerCase(),
+          pin: existing ? (existing.pin || '') : '',
+          active: f.active.checked
+        });
+        closeModal();
+        showToast(existingId ? 'Team member updated' : 'Team member added');
+      } catch (err) {
+        showToast('Failed to save team member', 'error');
+      }
+    };
+
+    // --- Delete Confirmation Modal (No browser confirm()) ---
+    window.confirmDelete = function(colName, id) {
+      const rec = state[colName] ? state[colName].find(item => item.id === id) : null;
+      const label = rec ? rec.name : id;
+      openModal(`
+        <div class="p-6 text-center space-y-3">
+          <div class="w-12 h-12 rounded-full bg-red-100 text-red-600 flex items-center justify-center mx-auto text-xl">🗑️</div>
+          <h3 class="font-bold text-navy text-base">Delete "${escapeHtml(label)}"?</h3>
+          <p class="text-xs text-slate-500">This removes the item from active lists. You can re-add it anytime.</p>
+          <div class="flex gap-2 pt-2">
+            <button type="button" onclick="closeModal()" class="flex-1 py-2.5 rounded-xl bg-slate-100 text-slate-700 text-xs font-bold">Cancel</button>
+            <button type="button" onclick="executeDelete('${colName}', '${id}')" class="flex-1 py-2.5 rounded-xl bg-red-600 text-white text-xs font-bold">Delete</button>
+          </div>
+        </div>
+      `);
+    };
+
+    window.executeDelete = async function(colName, id) {
+      try {
+        await removeDoc(colName, id);
+        closeModal();
+        showToast('Deleted successfully', 'warn');
+      } catch (err) {
+        showToast('Failed to delete', 'error');
+      }
+    };
+
+    // =========================================================================
+    // 10. UI RENDERING
+    // =========================================================================
+    function render() {
+      if (!state.ready) return;
+      const root = document.getElementById('app');
+      if (!state.session) {
+        root.innerHTML = renderLoginView();
+      } else if (state.session.role === 'admin') {
+        root.innerHTML = renderAdminView();
+      } else {
+        root.innerHTML = renderSOView();
+      }
+    }
+
+    // --- A. LOGIN VIEW ---
+    function renderLoginView() {
+      const step = state.loginStep;
+      const pUser = state.pendingUser;
+
+      return `
+        <div class="flex-1 flex flex-col justify-center px-5 py-8">
+          <div class="bg-white rounded-3xl shadow-xl border border-slate-200/80 overflow-hidden">
+            <div class="bg-navy px-6 py-8 text-center text-white">
+              <div class="w-14 h-14 rounded-2xl bg-tealbrand/30 border border-tealbrand/60 flex items-center justify-center mx-auto mb-3">
+                <svg class="w-8 h-8 text-amber-300" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M3 3h2l.4 2M7 13h10l4-8H5.4M7 13L5.4 5M7 13l-2.293 2.293c-.63.63-.184 1.707.707 1.707H17m0 0a2 2 0 100 4 2 2 0 000-4zm-8 2a2 2 0 11-4 0 2 2 0 014 0z" />
+                </svg>
+              </div>
+              <h1 class="text-xl font-extrabold tracking-tight">${escapeHtml(state.settings.companyName)}</h1>
+              <p class="text-xs font-medium text-teal-200 mt-1 uppercase tracking-wider">Daily Order Portal</p>
+              <div class="mt-3 inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-white/10 text-[11px] text-slate-200">
+                <span>${getISTDisplayDate()}</span>
+                <span>•</span>
+                <span>Cutoff ${formatCutoff12h(state.settings.cutoffTime)} IST</span>
+              </div>
+            </div>
+
+            ${step === 'email' ? `
+              <form onsubmit="handleEmailContinue(event)" class="p-6 space-y-4">
+                <div>
+                  <label class="block text-xs font-semibold text-slate-600 mb-1.5">Email Address (Username)</label>
+                  <input
+                    type="email"
+                    required
+                    value="${escapeHtml(state.loginEmail)}"
+                    oninput="window._setLoginEmail(this.value)"
+                    placeholder="Enter your registered email"
+                    class="w-full px-4 py-3.5 rounded-xl border border-slate-300 text-sm focus:ring-2 focus:ring-tealbrand focus:border-tealbrand outline-none"
+                  />
+                </div>
+                ${state.loginError ? `<div class="p-3 rounded-xl bg-red-50 border border-red-200 text-xs font-medium text-red-700">${escapeHtml(state.loginError)}</div>` : ''}
+                <button type="submit" class="w-full py-3.5 rounded-xl bg-navy hover:bg-navy-light text-white font-bold text-sm shadow-md active:scale-[0.99] transition">
+                  Continue →
+                </button>
+              </form>
+            ` : step === 'setup_pin' ? `
+              <form onsubmit="handlePinSetupSubmit(event)" class="p-6 space-y-4">
+                <div class="flex items-center justify-between bg-teal-50 border border-teal-200 rounded-xl px-3.5 py-2.5">
+                  <div class="min-w-0">
+                    <div class="text-xs font-bold text-navy truncate">${escapeHtml(pUser.name)}</div>
+                    <div class="text-[11px] text-tealbrand truncate">${escapeHtml(pUser.email)}</div>
+                  </div>
+                  <button type="button" onclick="backToEmailStep()" class="text-xs font-bold text-slate-500 hover:text-navy shrink-0 ml-2">Change</button>
+                </div>
+                <div class="text-center">
+                  <h2 class="text-base font-extrabold text-navy">Set Your 4-Digit PIN</h2>
+                  <p class="text-xs text-slate-500 mt-0.5">First-time login: create a personal 4-digit PIN for quick daily access.</p>
+                </div>
+                <div>
+                  <label class="block text-xs font-semibold text-slate-600 mb-1">Create 4-Digit PIN</label>
+                  <input type="password" inputmode="numeric" maxlength="4" required value="${escapeHtml(state.loginPin)}" oninput="window._setLoginPin(this.value)" placeholder="••••" class="w-full px-4 py-3 rounded-xl border border-slate-300 text-center text-lg font-bold tracking-[0.5em] focus:ring-2 focus:ring-tealbrand outline-none" />
+                </div>
+                <div>
+                  <label class="block text-xs font-semibold text-slate-600 mb-1">Confirm 4-Digit PIN</label>
+                  <input type="password" inputmode="numeric" maxlength="4" required value="${escapeHtml(state.loginConfirmPin)}" oninput="window._setLoginConfirmPin(this.value)" placeholder="••••" class="w-full px-4 py-3 rounded-xl border border-slate-300 text-center text-lg font-bold tracking-[0.5em] focus:ring-2 focus:ring-tealbrand outline-none" />
+                </div>
+                ${state.loginError ? `<div class="p-3 rounded-xl bg-red-50 border border-red-200 text-xs font-medium text-red-700">${escapeHtml(state.loginError)}</div>` : ''}
+                <button type="submit" class="w-full py-3.5 rounded-xl bg-tealbrand hover:bg-tealbrand-dark text-white font-bold text-sm shadow-md">
+                  Save PIN &amp; Sign In
+                </button>
+              </form>
+            ` : `
+              <form onsubmit="handlePinLoginSubmit(event)" class="p-6 space-y-4">
+                <div class="flex items-center justify-between bg-slate-100 rounded-xl px-3.5 py-2.5">
+                  <div class="min-w-0">
+                    <div class="text-xs font-bold text-navy truncate">${escapeHtml(pUser.name)}</div>
+                    <div class="text-[11px] text-slate-500 truncate">${escapeHtml(pUser.email)}</div>
+                  </div>
+                  <button type="button" onclick="backToEmailStep()" class="text-xs font-bold text-tealbrand hover:text-navy shrink-0 ml-2">Change</button>
+                </div>
+                <div>
+                  <label class="block text-xs font-bold text-slate-700 text-center mb-2">Enter Your 4-Digit PIN</label>
+                  <input type="password" inputmode="numeric" maxlength="4" required autofocus value="${escapeHtml(state.loginPin)}" oninput="window._setLoginPin(this.value)" placeholder="••••" class="w-full px-4 py-3.5 rounded-xl border-2 border-slate-300 text-center text-xl font-extrabold tracking-[0.6em] focus:border-navy outline-none" />
+                </div>
+                ${state.loginError ? `<div class="p-3 rounded-xl bg-red-50 border border-red-200 text-xs font-medium text-red-700">${escapeHtml(state.loginError)}</div>` : ''}
+                <button type="submit" class="w-full py-3.5 rounded-xl bg-navy hover:bg-navy-light text-white font-bold text-sm shadow-md">
+                  ${pUser.role === 'admin' ? 'Unlock Admin Dashboard' : 'Sign In to Order Portal'}
+                </button>
+                <div class="text-center pt-1">
+                  <button type="button" onclick="openForgotPinModal()" class="text-xs font-bold text-tealbrand hover:underline">
+                    Forgot PIN? Send to registered email
+                  </button>
+                </div>
+              </form>
+            `}
+
+            <!-- Quick Login Directory -->
+            <div class="border-t border-slate-100 bg-slate-50/70 px-6 py-4">
+              <button type="button" onclick="window._toggleDirectory()" class="w-full flex items-center justify-between text-xs font-semibold text-slate-500 hover:text-navy">
+                <span>Quick Login Directory (Demo / Setup)</span>
+                <span>${state.showDirectory ? '▲' : '▼'}</span>
+              </button>
+              ${state.showDirectory ? `
+                <div class="mt-3 space-y-2">
+                  <button type="button" onclick="quickFillLogin('${escapeHtml(state.settings.leaderEmail)}')" class="w-full text-left px-3 py-2.5 rounded-xl bg-white border border-slate-200 hover:border-tealbrand flex items-center justify-between">
+                    <div>
+                      <div class="text-xs font-bold text-navy">${escapeHtml(state.settings.leaderName)}</div>
+                      <div class="text-[11px] text-slate-500">${escapeHtml(state.settings.leaderEmail)}</div>
+                    </div>
+                    <span class="px-2 py-0.5 rounded-md bg-navy text-white text-[10px] font-bold">Admin • PIN ${escapeHtml(state.settings.adminPin || 'Unset')}</span>
+                  </button>
+                  ${state.team.filter(t => t.active !== false).map(t => `
+                    <button type="button" onclick="quickFillLogin('${escapeHtml(t.email)}')" class="w-full text-left px-3 py-2.5 rounded-xl bg-white border border-slate-200 hover:border-tealbrand flex items-center justify-between">
+                      <div>
+                        <div class="text-xs font-bold text-slate-800">${escapeHtml(t.name)}</div>
+                        <div class="text-[11px] text-slate-500">${escapeHtml(t.email)}</div>
+                      </div>
+                      <span class="px-2 py-0.5 rounded-md text-[10px] font-bold ${t.pin ? 'bg-teal-50 text-tealbrand' : 'bg-amber-100 text-amber-800'}">
+                        ${t.pin ? 'PIN: ' + escapeHtml(t.pin) : '1st Login (Set PIN)'}
+                      </span>
+                    </button>
+                  `).join('')}
+                </div>
+              ` : ''}
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    window._setLoginEmail = (val) => { state.loginEmail = val; };
+    window._setLoginPin = (val) => { state.loginPin = val; };
+    window._setLoginConfirmPin = (val) => { state.loginConfirmPin = val; };
+    window._toggleDirectory = () => { state.showDirectory = !state.showDirectory; render(); };
+
+    // --- B. SALES OFFICER VIEW ---
+    function renderSOView() {
+      const locked = isOrdersLocked();
+      const myDists = state.distributors.filter(d => d.soId === state.session.soId && d.active !== false);
+      const todayOrders = getTodayOrders().filter(o => o.soId === state.session.soId);
+      const savedMap = {};
+      todayOrders.forEach(o => { if (o.totalQty > 0) savedMap[o.distId] = o; });
+
+      const activeSkus = state.skus.filter(s => s.active !== false);
+      const categories = ['All', ...new Set(activeSkus.map(s => s.category))];
+      const q = state.soSearch.trim().toLowerCase();
+      const filteredSkus = activeSkus.filter(s => {
+        if (state.soCategory !== 'All' && s.category !== state.soCategory) return false;
+        if (q && !s.name.toLowerCase().includes(q) && !s.code.toLowerCase().includes(q)) return false;
+        return true;
+      });
+
+      const totals = computeDraftTotals();
+      const selectedSaved = state.selectedDistId ? savedMap[state.selectedDistId] : null;
+
+      return `
+        <header class="sticky top-0 z-30 bg-navy text-white px-4 py-3.5 shadow-md">
+          <div class="flex items-center justify-between gap-2">
+            <div class="min-w-0">
+              <div class="flex items-center gap-1.5 flex-wrap">
+                <h1 class="text-base font-extrabold truncate">${escapeHtml(state.settings.companyName)}</h1>
+                <span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${locked ? 'bg-red-500/20 text-red-200 border border-red-400/40' : 'bg-emerald-500/20 text-emerald-200 border border-emerald-400/40'}">
+                  ${locked ? 'Locked' : 'Open till ' + formatCutoff12h(state.settings.cutoffTime) + ' IST'}
+                </span>
+                <span class="px-1.5 py-0.5 rounded-full text-[9px] font-bold ${isCloudSyncActive() ? 'bg-teal-400/20 text-teal-200' : 'bg-white/10 text-slate-300'}">
+                  ${isCloudSyncActive() ? '● Cloud Sync' : '● Local Mode'}
+                </span>
+              </div>
+              <p class="text-xs text-slate-300 mt-0.5">${escapeHtml(state.session.name)} • ${getISTDisplayDate()}</p>
+            </div>
+            <div class="flex items-center gap-1.5 shrink-0">
+              <button type="button" onclick="openSOChangePinModal()" class="px-2.5 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-semibold">⚙️ PIN</button>
+              <button type="button" onclick="handleSignOut()" class="px-3 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-semibold">Sign Out</button>
+            </div>
+          </div>
+        </header>
+
+        <main class="flex-1 px-4 pt-4 pb-32 space-y-3">
+          ${locked ? `
+            <div class="p-3.5 rounded-2xl bg-red-50 border border-red-200 text-xs font-semibold text-red-700">
+              Cutoff time (${formatCutoff12h(state.settings.cutoffTime)} IST) has passed or orders are locked by Admin. View-only mode active.
+            </div>
+          ` : ''}
+
+          <!-- Distributor Picker Card -->
+          <div class="bg-white rounded-2xl p-4 border border-slate-200/80 shadow-xs space-y-3">
+            <div class="flex items-center justify-between">
+              <label class="text-xs font-bold uppercase tracking-wider text-slate-500">1. Select Distributor (${Object.keys(savedMap).length}/${myDists.length} Saved)</label>
+              <button type="button" onclick="exportSOExcel()" class="text-xs font-bold text-tealbrand hover:underline">↓ My Excel</button>
+            </div>
+            <select onchange="selectDistributor(this.value)" class="w-full px-3.5 py-3 rounded-xl border-2 border-slate-200 focus:border-tealbrand text-sm font-semibold bg-white outline-none">
+              <option value="">-- Tap to choose allotted distributor --</option>
+              ${myDists.map(d => `
+                <option value="${d.id}" ${state.selectedDistId === d.id ? 'selected' : ''}>
+                  ${savedMap[d.id] ? '✓ ' + escapeHtml(d.name) + ' (' + savedMap[d.id].totalQty + ' u)' : escapeHtml(d.name)}
+                </option>
+              `).join('')}
+            </select>
+            ${selectedSaved ? `<p class="text-[11px] font-medium text-emerald-700">Loaded saved order (${selectedSaved.totalQty} units). Edit any quantity and tap Update Order.</p>` : ''}
+          </div>
+
+          ${state.selectedDistId ? `
+            <!-- Search & Category Pills -->
+            <div class="space-y-2">
+              <input
+                type="text"
+                value="${escapeHtml(state.soSearch)}"
+                oninput="window._setSOSearch(this.value)"
+                placeholder="Search SKU by name or code..."
+                class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 bg-white text-sm outline-none focus:border-tealbrand"
+              />
+              <div class="flex gap-1.5 overflow-x-auto no-scrollbar pb-1">
+                ${categories.map(cat => `
+                  <button type="button" onclick="window._setSOCat('${escapeHtml(cat)}')" class="px-3 py-1.5 rounded-full text-xs font-semibold whitespace-nowrap ${state.soCategory === cat ? 'bg-navy text-white' : 'bg-white text-slate-600 border border-slate-200'}">
+                    ${escapeHtml(cat)}
+                  </button>
+                `).join('')}
+              </div>
+            </div>
+
+            <!-- SKU List -->
+            <div class="space-y-2">
+              ${filteredSkus.map(sku => {
+                const qty = Number(state.draftQty[sku.id]) || 0;
+                const tgt = Number(sku.defaultTarget) || 0;
+                const met = tgt > 0 && qty >= tgt;
+                const borderCls = met ? 'border-l-4 border-l-emerald-500' : (qty > 0 ? 'border-l-4 border-l-tealbrand' : '');
+                return `
+                  <div id="card_${sku.id}" class="bg-white rounded-2xl p-3 border border-slate-200/80 flex items-center justify-between gap-2 ${borderCls}">
+                    <div class="min-w-0 flex-1">
+                      <div class="text-xs font-bold text-navy leading-snug">${escapeHtml(sku.name)}</div>
+                      <div class="flex items-center gap-1.5 flex-wrap mt-1">
+                        <span class="text-[11px] text-slate-500">${escapeHtml(sku.code)} • ₹${Number(sku.rate).toFixed(2)}</span>
+                        ${tgt > 0 ? `<span id="tgt_${sku.id}" class="px-2 py-0.5 rounded-full text-[10px] font-bold ${met ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-800'}">Target: ${tgt}</span>` : ''}
+                      </div>
+                    </div>
+                    <div class="flex items-center gap-1 shrink-0">
+                      <button type="button" ${locked ? 'disabled' : ''} onclick="adjustQty('${sku.id}', -1)" class="w-8 h-9 rounded-lg bg-slate-100 text-navy font-bold text-base disabled:opacity-40">−</button>
+                      <input
+                        id="qty_${sku.id}"
+                        type="number"
+                        inputmode="numeric"
+                        min="0"
+                        ${locked ? 'disabled' : ''}
+                        value="${qty > 0 ? qty : ''}"
+                        placeholder="0"
+                        oninput="setQtyDirect('${sku.id}', this.value)"
+                        class="w-14 h-9 text-center rounded-lg border border-slate-300 text-sm font-extrabold text-tealbrand bg-sky-50/50 outline-none focus:border-tealbrand disabled:bg-slate-100"
+                      />
+                      <button type="button" ${locked ? 'disabled' : ''} onclick="adjustQty('${sku.id}', 1)" class="w-8 h-9 rounded-lg bg-slate-100 text-navy font-bold text-base disabled:opacity-40">+</button>
+                    </div>
+                  </div>
+                `;
+              }).join('')}
+            </div>
+          ` : `
+            <div class="bg-white rounded-2xl p-8 text-center border border-dashed border-slate-300 text-slate-500 text-sm">
+              Select a distributor above to enter or edit today's confirmed bakery order.
+            </div>
+          `}
+        </main>
+
+        ${state.selectedDistId ? `
+          <div class="fixed bottom-0 left-0 right-0 z-30 bg-white border-t border-slate-200 px-4 py-3 shadow-2xl">
+            <div class="max-w-2xl mx-auto flex items-center justify-between gap-3">
+              <div>
+                <div id="soFooterSkus" class="text-[11px] font-semibold text-slate-500">${totals.skuCount} SKUs selected</div>
+                <div id="soFooterTotals" class="text-sm font-extrabold text-navy">${totals.totalQty.toLocaleString('en-IN')} units • ${formatINR(totals.totalValue)}</div>
+              </div>
+              <button type="button" ${locked || state.isSaving ? 'disabled' : ''} onclick="saveDistributorOrder()" class="px-5 py-3 rounded-xl bg-tealbrand hover:bg-tealbrand-dark text-white font-bold text-sm shadow-md disabled:opacity-50">
+                ${state.isSaving ? 'Saving...' : (selectedSaved ? 'Update Order' : 'Save Order')}
+              </button>
+            </div>
+          </div>
+        ` : ''}
+      `;
+    }
+
+    window._setSOSearch = (v) => { state.soSearch = v; render(); };
+    window._setSOCat = (c) => { state.soCategory = c; render(); };
+
+    // --- C. MANAGER ADMIN VIEW ---
+    function renderAdminView() {
+      const activeSOs = state.team.filter(t => t.active !== false);
+      const activeDists = state.distributors.filter(d => d.active !== false);
+      const activeSkus = state.skus.filter(s => s.active !== false);
+      const todayOrders = getTodayOrders();
+
+      const reportedDistIds = new Set(todayOrders.filter(o => o.totalQty > 0).map(o => o.distId));
+      const totalVol = todayOrders.reduce((s, o) => s + (Number(o.totalQty) || 0), 0);
+      const totalVal = todayOrders.reduce((s, o) => s + (Number(o.totalValue) || 0), 0);
+      const totalTarget = activeSkus.reduce((s, sk) => s + ((Number(sk.defaultTarget) || 0) * Math.max(1, activeSOs.length)), 0);
+      const pctTarget = totalTarget > 0 ? Math.round((totalVol / totalTarget) * 1000) / 10 : 0;
+
+      return `
+        <header class="sticky top-0 z-30 bg-navy text-white px-4 py-3.5 shadow-md">
+          <div class="flex items-center justify-between gap-2">
+            <div class="min-w-0">
+              <div class="flex items-center gap-1.5 flex-wrap">
+                <h1 class="text-base font-extrabold truncate">${escapeHtml(state.settings.companyName)}</h1>
+                <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-400/20 text-amber-200 border border-amber-400/40">ADMIN</span>
+                <span class="px-1.5 py-0.5 rounded-full text-[9px] font-bold ${isCloudSyncActive() ? 'bg-teal-400/20 text-teal-200' : 'bg-white/10 text-slate-300'}">
+                  ${isCloudSyncActive() ? '● Cloud Sync' : '● Local Mode'}
+                </span>
+              </div>
+              <p class="text-xs text-slate-300 mt-0.5">${getISTDisplayDate()} • Cutoff ${formatCutoff12h(state.settings.cutoffTime)} IST</p>
+            </div>
+            <button type="button" onclick="handleSignOut()" class="px-3 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-semibold shrink-0">Sign Out</button>
+          </div>
+        </header>
+
+        <main class="flex-1 px-4 py-4 space-y-4 pb-12">
+          <!-- KPI Grid -->
+          <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+            <div class="bg-white rounded-2xl p-3 border border-slate-200/80 border-t-4 border-t-tealbrand">
+              <div class="text-[10px] font-bold uppercase text-slate-500">Dists Reported</div>
+              <div class="text-lg font-extrabold text-navy mt-0.5">${reportedDistIds.size} / ${activeDists.length}</div>
+            </div>
+            <div class="bg-white rounded-2xl p-3 border border-slate-200/80 border-t-4 border-t-navy">
+              <div class="text-[10px] font-bold uppercase text-slate-500">Collective Vol</div>
+              <div class="text-lg font-extrabold text-navy mt-0.5">${totalVol.toLocaleString('en-IN')}</div>
+            </div>
+            <div class="bg-white rounded-2xl p-3 border border-slate-200/80 border-t-4 border-t-amber-500">
+              <div class="text-[10px] font-bold uppercase text-slate-500">Target Achieved</div>
+              <div class="text-lg font-extrabold text-navy mt-0.5">${pctTarget}%</div>
+            </div>
+            <div class="bg-white rounded-2xl p-3 border border-slate-200/80 border-t-4 border-t-emerald-600">
+              <div class="text-[10px] font-bold uppercase text-slate-500">Est. Value</div>
+              <div class="text-lg font-extrabold text-navy mt-0.5">${formatINR(totalVal)}</div>
+            </div>
+          </div>
+
+          <!-- Quick Action Buttons -->
+          <div class="grid grid-cols-2 gap-2.5">
+            <button type="button" onclick="toggleAdminFreeze()" class="py-2.5 px-3 rounded-xl font-bold text-xs text-white shadow-xs ${state.settings.allowEdits ? 'bg-red-600 hover:bg-red-700' : 'bg-emerald-600 hover:bg-emerald-700'}">
+              ${state.settings.allowEdits ? '🔒 Freeze Edits Now' : '🔓 Re-Open Edits'}
+            </button>
+            <button type="button" onclick="exportAdminMasterExcel()" class="py-2.5 px-3 rounded-xl bg-tealbrand hover:bg-tealbrand-dark text-white font-bold text-xs shadow-xs">
+              ↓ Export Master Excel
+            </button>
+          </div>
+
+          <!-- Admin Navigation Tabs -->
+          <div class="grid grid-cols-4 gap-1 bg-slate-200/80 p-1 rounded-xl">
+            ${[
+              ['tracker', 'Tracker'],
+              ['collated', 'SKUs'],
+              ['masters', 'Masters'],
+              ['settings', 'Settings']
+            ].map(([key, lbl]) => `
+              <button type="button" onclick="window._setAdminTab('${key}')" class="py-2 rounded-lg text-xs font-bold transition ${state.adminTab === key ? 'bg-white text-navy shadow-xs' : 'text-slate-600'}">
+                ${lbl}
+              </button>
+            `).join('')}
+          </div>
+
+          ${state.adminTab === 'tracker' ? renderAdminTrackerTab(activeSOs, activeDists, todayOrders) : ''}
+          ${state.adminTab === 'collated' ? renderAdminCollatedTab(activeSOs, activeSkus, todayOrders) : ''}
+          ${state.adminTab === 'masters' ? renderAdminMastersTab() : ''}
+          ${state.adminTab === 'settings' ? renderAdminSettingsTab() : ''}
+        </main>
+      `;
+    }
+
+    window._setAdminTab = (tab) => { state.adminTab = tab; render(); };
+
+    function renderAdminTrackerTab(activeSOs, activeDists, todayOrders) {
+      return `
+        <div class="space-y-3">
+          ${activeSOs.map(so => {
+            const dists = activeDists.filter(d => d.soId === so.id);
+            const soOrders = todayOrders.filter(o => o.soId === so.id && o.totalQty > 0);
+            const submittedIds = new Set(soOrders.map(o => o.distId));
+            const pendingDists = dists.filter(d => !submittedIds.has(d.id));
+            const soVol = soOrders.reduce((s, o) => s + (Number(o.totalQty) || 0), 0);
+            const soVal = soOrders.reduce((s, o) => s + (Number(o.totalValue) || 0), 0);
+            const cov = dists.length ? Math.round((submittedIds.size / dists.length) * 100) : 0;
+            const isOpen = state.expandedSO[so.id] !== undefined ? state.expandedSO[so.id] : pendingDists.length > 0;
+            const waText = encodeURIComponent(
+              `Hi ${so.name}, reminder for ${getISTDisplayDate()} English Oven orders (cutoff ${formatCutoff12h(state.settings.cutoffTime)} IST). Pending distributors (${pendingDists.length}): ${pendingDists.map(d => d.name).join(', ')}.`
+            );
+
+            return `
+              <div class="bg-white rounded-2xl border border-slate-200/80 overflow-hidden shadow-xs">
+                <div onclick="window._toggleSOExpand('${so.id}')" class="p-4 cursor-pointer flex items-center justify-between gap-2">
+                  <div>
+                    <div class="text-sm font-extrabold text-navy">${escapeHtml(so.name)}</div>
+                    <div class="text-xs text-slate-500 mt-0.5">${soVol.toLocaleString('en-IN')} units • ${formatINR(soVal)}</div>
+                  </div>
+                  <div class="text-right">
+                    <span class="px-2.5 py-1 rounded-full text-[11px] font-bold ${cov === 100 ? 'bg-emerald-100 text-emerald-700' : (cov > 0 ? 'bg-amber-100 text-amber-800' : 'bg-red-100 text-red-700')}">
+                      ${submittedIds.size} / ${dists.length} Dists
+                    </span>
+                  </div>
+                </div>
+                <div class="h-1.5 bg-slate-100"><div class="h-full ${cov === 100 ? 'bg-emerald-500' : 'bg-tealbrand'}" style="width:${cov}%"></div></div>
+                ${isOpen ? `
+                  <div class="p-3.5 bg-slate-50/70 border-t border-slate-100 space-y-2">
+                    ${pendingDists.length > 0 ? `
+                      <div class="flex items-center justify-between gap-2 pb-1">
+                        <span class="text-xs font-bold text-amber-700">${pendingDists.length} pending distributor(s)</span>
+                        <a href="https://wa.me/?text=${waText}" target="_blank" class="px-3 py-1.5 rounded-lg bg-emerald-600 text-white text-[11px] font-bold">WhatsApp Reminder</a>
+                      </div>
+                    ` : `<div class="text-xs font-bold text-emerald-700">All allotted distributors submitted!</div>`}
+                    ${dists.map(d => {
+                      const ord = soOrders.find(o => o.distId === d.id);
+                      return `
+                        <div class="flex items-center justify-between text-xs py-1.5 border-t border-slate-200/60">
+                          <span class="font-medium text-slate-700 truncate pr-2">${escapeHtml(d.name)}</span>
+                          <span class="font-bold shrink-0 ${ord ? 'text-emerald-700' : 'text-amber-600'}">
+                            ${ord ? '✓ ' + ord.totalQty + ' u (' + formatINR(ord.totalValue) + ')' : '⏳ Pending'}
+                          </span>
+                        </div>
+                      `;
+                    }).join('')}
+                  </div>
+                ` : ''}
+              </div>
+            `;
+          }).join('')}
+        </div>
+      `;
+    }
+
+    window._toggleSOExpand = (id) => {
+      state.expandedSO[id] = !(state.expandedSO[id] === true);
+      render();
+    };
+
+    function renderAdminCollatedTab(activeSOs, activeSkus, todayOrders) {
+      const q = state.collatedSearch.trim().toLowerCase();
+      const rows = activeSkus.map(sku => {
+        const bySo = activeSOs.map(so => ({
+          name: so.name,
+          qty: todayOrders.filter(o => o.soId === so.id).reduce((s, o) => s + (o.items ? (Number(o.items[sku.id]) || 0) : 0), 0)
+        })).filter(x => x.qty > 0);
+        const qty = bySo.reduce((s, x) => s + x.qty, 0);
+        const tgt = (Number(sku.defaultTarget) || 0) * Math.max(1, activeSOs.length);
+        return { sku, qty, val: qty * (Number(sku.rate) || 0), tgt, bySo };
+      }).filter(r => {
+        if (q && !r.sku.name.toLowerCase().includes(q) && !r.sku.code.toLowerCase().includes(q)) return false;
+        if (state.collatedFilter === 'Ordered' && r.qty <= 0) return false;
+        if (state.collatedFilter === 'BelowTarget' && (r.tgt <= 0 || r.qty >= r.tgt)) return false;
+        return true;
+      });
+
+      return `
+        <div class="space-y-3">
+          <div class="flex gap-2">
+            <input type="text" value="${escapeHtml(state.collatedSearch)}" oninput="window._setColSearch(this.value)" placeholder="Search SKU..." class="flex-1 px-3 py-2 rounded-xl border border-slate-200 bg-white text-xs outline-none" />
+            <select onchange="window._setColFilter(this.value)" class="px-3 py-2 rounded-xl border border-slate-200 bg-white text-xs font-semibold outline-none">
+              <option value="All" ${state.collatedFilter === 'All' ? 'selected' : ''}>All SKUs</option>
+              <option value="Ordered" ${state.collatedFilter === 'Ordered' ? 'selected' : ''}>Ordered (&gt;0)</option>
+              <option value="BelowTarget" ${state.collatedFilter === 'BelowTarget' ? 'selected' : ''}>Below Target</option>
+            </select>
+          </div>
+          <div class="space-y-2">
+            ${rows.map(r => `
+              <div class="bg-white rounded-2xl p-3.5 border border-slate-200/80">
+                <div class="flex items-start justify-between gap-2">
+                  <div>
+                    <div class="text-xs font-bold text-navy">${escapeHtml(r.sku.name)}</div>
+                    <div class="text-[11px] text-slate-500">${escapeHtml(r.sku.code)} • ${escapeHtml(r.sku.category)} • ₹${Number(r.sku.rate).toFixed(2)}</div>
+                  </div>
+                  <div class="text-right shrink-0">
+                    <div class="text-sm font-extrabold text-tealbrand">${r.qty.toLocaleString('en-IN')} u</div>
+                    <div class="text-[11px] text-slate-500">${formatINR(r.val)}</div>
+                  </div>
+                </div>
+                <div class="flex gap-1.5 flex-wrap mt-2">
+                  <span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${r.qty >= r.tgt && r.tgt > 0 ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-800'}">
+                    Target: ${r.tgt}
+                  </span>
+                  ${r.bySo.map(b => `<span class="px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 text-[10px] font-semibold">${escapeHtml(b.name)}: ${b.qty}</span>`).join('')}
+                </div>
+              </div>
+            `).join('')}
+          </div>
+        </div>
+      `;
+    }
+
+    window._setColSearch = (v) => { state.collatedSearch = v; render(); };
+    window._setColFilter = (v) => { state.collatedFilter = v; render(); };
+
+    function renderAdminMastersTab() {
+      const sub = state.masterSubTab;
+      const soNameMap = {};
+      state.team.forEach(t => { soNameMap[t.id] = t.name; });
+
+      return `
+        <div class="space-y-3">
+          <div class="flex items-center justify-between gap-2">
+            <div class="flex gap-1.5">
+              ${[['skus', 'SKUs (' + state.skus.length + ')'], ['distributors', 'Dists (' + state.distributors.length + ')'], ['team', 'Team (' + state.team.length + ')']].map(([k, l]) => `
+                <button type="button" onclick="window._setMasterSub('${k}')" class="px-3 py-1.5 rounded-lg text-xs font-bold ${sub === k ? 'bg-navy text-white' : 'bg-white border border-slate-200 text-slate-600'}">${l}</button>
+              `).join('')}
+            </div>
+            <button type="button" onclick="${sub === 'skus' ? "openSkuModal('')" : (sub === 'distributors' ? "openDistModal('')" : "openTeamModal('')")}" class="px-3 py-1.5 rounded-lg bg-tealbrand text-white text-xs font-bold">
+              + Add
+            </button>
+          </div>
+
+          <div class="space-y-2">
+            ${sub === 'skus' ? state.skus.map(s => `
+              <div class="bg-white rounded-xl p-3 border border-slate-200 flex items-center justify-between gap-2">
+                <div class="min-w-0">
+                  <div class="text-xs font-bold text-navy truncate">${escapeHtml(s.name)}</div>
+                  <div class="text-[11px] text-slate-500">${escapeHtml(s.code)} • ₹${Number(s.rate).toFixed(2)} • Tgt ${s.defaultTarget || 0}</div>
+                </div>
+                <div class="flex gap-1.5 shrink-0">
+                  <button type="button" onclick="openSkuModal('${s.id}')" class="px-2.5 py-1.5 rounded-lg bg-slate-100 text-slate-700 text-xs font-semibold">Edit</button>
+                  <button type="button" onclick="confirmDelete('skus', '${s.id}')" class="px-2.5 py-1.5 rounded-lg bg-red-50 text-red-600 text-xs font-semibold">Del</button>
+                </div>
+              </div>
+            `).join('') : ''}
+
+            ${sub === 'distributors' ? state.distributors.map(d => `
+              <div class="bg-white rounded-xl p-3 border border-slate-200 flex items-center justify-between gap-2">
+                <div class="min-w-0">
+                  <div class="text-xs font-bold text-navy truncate">${escapeHtml(d.name)}</div>
+                  <div class="text-[11px] text-slate-500">Allotted SO: <strong>${escapeHtml(soNameMap[d.soId] || d.soId)}</strong></div>
+                </div>
+                <div class="flex gap-1.5 shrink-0">
+                  <button type="button" onclick="openDistModal('${d.id}')" class="px-2.5 py-1.5 rounded-lg bg-slate-100 text-slate-700 text-xs font-semibold">Edit</button>
+                  <button type="button" onclick="confirmDelete('distributors', '${d.id}')" class="px-2.5 py-1.5 rounded-lg bg-red-50 text-red-600 text-xs font-semibold">Del</button>
+                </div>
+              </div>
+            `).join('') : ''}
+
+            ${sub === 'team' ? state.team.map(t => `
+              <div class="bg-white rounded-xl p-3 border border-slate-200 flex items-center justify-between gap-2">
+                <div class="min-w-0">
+                  <div class="text-xs font-bold text-navy flex items-center gap-1.5 flex-wrap">
+                    <span>${escapeHtml(t.name)}</span>
+                    <span class="px-1.5 py-0.5 rounded text-[10px] ${t.active !== false ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-200 text-slate-500'}">${t.active !== false ? 'Active' : 'Inactive'}</span>
+                    <span class="px-1.5 py-0.5 rounded text-[10px] ${t.pin ? 'bg-teal-50 text-tealbrand' : 'bg-amber-100 text-amber-800'}">${t.pin ? 'PIN Set' : 'PIN Unset'}</span>
+                  </div>
+                  <div class="text-[11px] text-slate-500 truncate">${escapeHtml(t.email)}</div>
+                </div>
+                <div class="flex gap-1.5 shrink-0">
+                  ${t.pin ? `<button type="button" onclick="resetMemberPin('${t.id}')" class="px-2 py-1.5 rounded-lg bg-amber-50 text-amber-700 text-[11px] font-semibold">Reset PIN</button>` : ''}
+                  <button type="button" onclick="openTeamModal('${t.id}')" class="px-2.5 py-1.5 rounded-lg bg-slate-100 text-slate-700 text-xs font-semibold">Edit</button>
+                  <button type="button" onclick="confirmDelete('team', '${t.id}')" class="px-2.5 py-1.5 rounded-lg bg-red-50 text-red-600 text-xs font-semibold">Del</button>
+                </div>
+              </div>
+            `).join('') : ''}
+          </div>
+        </div>
+      `;
+    }
+
+    window._setMasterSub = (s) => { state.masterSubTab = s; render(); };
+
+    function renderAdminSettingsTab() {
+      const s = state.settings;
+      return `
+        <div class="space-y-4">
+          <form onsubmit="saveAdminSettings(event)" class="bg-white rounded-2xl p-5 border border-slate-200/80 shadow-xs space-y-4">
+            <h2 class="text-sm font-extrabold text-navy border-b border-slate-100 pb-2">System Settings &amp; Cutoff Controls</h2>
+            <div>
+              <label class="block text-xs font-semibold text-slate-600 mb-1">Company / Bakery Name</label>
+              <input name="companyName" required value="${escapeHtml(s.companyName)}" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm outline-none focus:ring-2 focus:ring-tealbrand" />
+            </div>
+            <div>
+              <label class="block text-xs font-semibold text-slate-600 mb-1">Team Leader Name</label>
+              <input name="leaderName" required value="${escapeHtml(s.leaderName)}" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm outline-none focus:ring-2 focus:ring-tealbrand" />
+            </div>
+            <div>
+              <label class="block text-xs font-semibold text-slate-600 mb-1">Team Leader Login Email</label>
+              <input name="leaderEmail" type="email" required value="${escapeHtml(s.leaderEmail)}" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm outline-none focus:ring-2 focus:ring-tealbrand" />
+            </div>
+            <div>
+              <label class="block text-xs font-semibold text-slate-600 mb-1">Cutoff Time (IST 24h)</label>
+              <input name="cutoffTime" type="time" required value="${escapeHtml(s.cutoffTime)}" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm outline-none focus:ring-2 focus:ring-tealbrand" />
+            </div>
+            <label class="flex items-center gap-3 pt-1">
+              <input name="allowEdits" type="checkbox" ${s.allowEdits ? 'checked' : ''} class="w-5 h-5 rounded text-tealbrand" />
+              <span class="text-sm font-medium text-slate-700">Allow SO Submissions Before Cutoff</span>
+            </label>
+            <button type="submit" class="w-full py-3 rounded-xl bg-navy hover:bg-navy-light text-white font-bold text-sm shadow-md">
+              Save System Settings
+            </button>
+          </form>
+
+          <form onsubmit="submitChangePin(event, 'admin')" class="bg-white rounded-2xl p-5 border border-slate-200/80 shadow-xs space-y-3.5">
+            <h2 class="text-sm font-extrabold text-navy border-b border-slate-100 pb-2">Change My Admin PIN</h2>
+            <div class="grid grid-cols-3 gap-2">
+              <div>
+                <label class="block text-[11px] font-semibold text-slate-600 mb-1">Current PIN</label>
+                <input name="currentPin" type="password" inputmode="numeric" maxlength="4" required placeholder="••••" class="w-full px-2 py-2.5 rounded-xl border border-slate-300 text-center text-sm font-bold tracking-widest outline-none focus:ring-2 focus:ring-tealbrand" />
+              </div>
+              <div>
+                <label class="block text-[11px] font-semibold text-slate-600 mb-1">New PIN</label>
+                <input name="newPin" type="password" inputmode="numeric" maxlength="4" required placeholder="••••" class="w-full px-2 py-2.5 rounded-xl border border-slate-300 text-center text-sm font-bold tracking-widest outline-none focus:ring-2 focus:ring-tealbrand" />
+              </div>
+              <div>
+                <label class="block text-[11px] font-semibold text-slate-600 mb-1">Confirm</label>
+                <input name="confirmPin" type="password" inputmode="numeric" maxlength="4" required placeholder="••••" class="w-full px-2 py-2.5 rounded-xl border border-slate-300 text-center text-sm font-bold tracking-widest outline-none focus:ring-2 focus:ring-tealbrand" />
+              </div>
+            </div>
+            <button type="submit" class="w-full py-2.5 rounded-xl bg-tealbrand hover:bg-tealbrand-dark text-white font-bold text-xs shadow-xs">
+              Update Admin PIN
+            </button>
+          </form>
+
+          <form onsubmit="saveSyncSettings(event)" class="bg-white rounded-2xl p-5 border border-slate-200/80 shadow-xs space-y-3.5">
+            <div class="flex items-center justify-between border-b border-slate-100 pb-2">
+              <h2 class="text-sm font-extrabold text-navy">Google Sheets Sync (Apps Script API)</h2>
+              <span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${isCloudSyncActive() ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-100 text-slate-500'}">
+                ${isCloudSyncActive() ? 'Active' : 'Local Mode'}
+              </span>
+            </div>
+            <p class="text-xs text-slate-500">Paste your deployed Google Apps Script <code class="bg-slate-100 px-1 rounded">/exec</code> URL to mirror daily orders, PIN updates, and Forgot PIN emails directly to your Master Google Sheet.</p>
+            <div>
+              <label class="block text-xs font-semibold text-slate-600 mb-1">Apps Script Web App URL</label>
+              <input name="syncUrl" type="url" value="${escapeHtml(s.syncUrl || '')}" placeholder="https://script.google.com/macros/s/.../exec" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-xs outline-none focus:ring-2 focus:ring-tealbrand" />
+            </div>
+            <label class="flex items-center gap-3">
+              <input name="syncEnabled" type="checkbox" ${s.syncEnabled ? 'checked' : ''} class="w-5 h-5 rounded text-tealbrand" />
+              <span class="text-sm font-medium text-slate-700">Enable Live Sync to Google Sheets</span>
+            </label>
+            <div class="grid grid-cols-2 gap-2.5 pt-1">
+              <button type="submit" class="py-2.5 rounded-xl bg-navy text-white font-bold text-xs">Save Sync Config</button>
+              <button type="button" onclick="testSyncConnection()" ${state.isSyncTesting ? 'disabled' : ''} class="py-2.5 rounded-xl bg-teal-50 text-tealbrand border border-teal-200 font-bold text-xs disabled:opacity-50">
+                ${state.isSyncTesting ? 'Testing...' : 'Test Connection'}
+              </button>
+            </div>
+          </form>
+        </div>
+      `;
+    }
+
+    // Boot Application
+    initDataLayer();
+  </script>
+</body>
+</html>
