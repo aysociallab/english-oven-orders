@@ -89,6 +89,9 @@
     const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : null;
     const LOCAL_STORE_KEY = 'english_oven_portal_data_v3';
 
+    // Pre-configured Apps Script Web App URL so all team phones sync automatically
+    const DEFAULT_SYNC_URL = "https://script.google.com/macros/s/AKfycbyUeeQ9DQgbuZnfuZiSrAFv6hlBxdBE2sWFjyr0-Qye2ER4RsCAsglR-hlvyPWeeXuLFQ/exec";
+
     let db = null;
     let useFirebase = false;
 
@@ -100,8 +103,8 @@
         leaderEmail: "pilankaranil@gmail.com",
         allowEdits: true,
         adminPin: "4545",
-        syncUrl: "",
-        syncEnabled: false
+        syncUrl: DEFAULT_SYNC_URL,
+        syncEnabled: true
       },
       team: [],
       distributors: [],
@@ -143,8 +146,8 @@
       leaderEmail: "pilankaranil@gmail.com",
       allowEdits: true,
       adminPin: "4545",
-      syncUrl: "",
-      syncEnabled: false
+      syncUrl: DEFAULT_SYNC_URL,
+      syncEnabled: true
     };
 
     const SEED_TEAM = [
@@ -274,7 +277,7 @@
       else if (type === 'warn') el.classList.add('bg-amber-600');
       else el.classList.add('bg-emerald-600');
       clearTimeout(toastTimer);
-      toastTimer = setTimeout(() => el.classList.add('hidden'), 3600);
+      toastTimer = setTimeout(() => el.classList.add('hidden'), 4500);
     }
 
     function openModal(html) {
@@ -316,11 +319,18 @@
         const raw = localStorage.getItem(LOCAL_STORE_KEY);
         if (raw) {
           const parsed = JSON.parse(raw);
-          state.settings = { ...SEED_SETTINGS, ...(parsed.settings || {}) };
+          const mergedSettings = { ...SEED_SETTINGS, ...(parsed.settings || {}) };
+          // Auto-fill default Sync URL if previously left blank
+          if (!mergedSettings.syncUrl) {
+            mergedSettings.syncUrl = DEFAULT_SYNC_URL;
+            mergedSettings.syncEnabled = true;
+          }
+          state.settings = mergedSettings;
           state.team = Array.isArray(parsed.team) && parsed.team.length ? parsed.team : [...SEED_TEAM];
           state.distributors = Array.isArray(parsed.distributors) && parsed.distributors.length ? parsed.distributors : [...SEED_DISTRIBUTORS];
           state.skus = Array.isArray(parsed.skus) && parsed.skus.length ? parsed.skus : [...SEED_SKUS];
           state.orders = Array.isArray(parsed.orders) ? parsed.orders : [];
+          saveLocalSnapshot();
           return;
         }
       } catch (err) {
@@ -389,7 +399,9 @@
           // Real-time listeners
           onSnapshot(docRef('settings', 'config'), (snap) => {
             if (snap.exists()) {
-              state.settings = { ...SEED_SETTINGS, ...snap.data() };
+              const s = { ...SEED_SETTINGS, ...snap.data() };
+              if (!s.syncUrl) { s.syncUrl = DEFAULT_SYNC_URL; s.syncEnabled = true; }
+              state.settings = s;
               render();
             }
           });
@@ -438,7 +450,7 @@
     }
 
     // =========================================================================
-    // 5. GOOGLE SHEETS APPS SCRIPT LIVE SYNC
+    // 5. GOOGLE SHEETS APPS SCRIPT LIVE SYNC (Strict JSON Verification)
     // =========================================================================
     function isCloudSyncActive() {
       return !!(state.settings.syncEnabled && state.settings.syncUrl && state.settings.syncUrl.trim().startsWith('http'));
@@ -446,20 +458,38 @@
 
     async function syncToGoogleSheets(payload) {
       if (!isCloudSyncActive()) {
-        return { synced: false, mode: 'local' };
+        return { synced: false, mode: 'local', error: 'Live Sync is turned OFF in Admin Settings.' };
       }
       try {
         const res = await fetch(state.settings.syncUrl.trim(), {
           method: 'POST',
+          redirect: 'follow',
           headers: { 'Content-Type': 'text/plain;charset=utf-8' },
           body: JSON.stringify(payload)
         });
-        let data = {};
-        try { data = await res.json(); } catch (_) {}
-        return { synced: res.ok, mode: 'cloud', data };
+        const text = await res.text();
+        let data = null;
+        try {
+          data = JSON.parse(text);
+        } catch (_) {
+          // Apps Script returns HTML when doPost(e) is missing or not deployed as a New Version
+          return {
+            synced: false,
+            mode: 'cloud',
+            error: 'Apps Script did not return JSON. Make sure doPost(e) is pasted in Code.gs and deployed as a NEW version (Access: Anyone).'
+          };
+        }
+        if (data && data.ok === true) {
+          return { synced: true, mode: 'cloud', data };
+        }
+        return {
+          synced: false,
+          mode: 'cloud',
+          error: (data && data.error) ? data.error : 'Apps Script returned an error.'
+        };
       } catch (err) {
-        console.warn('Google Sheets sync warning:', err);
-        return { synced: false, mode: 'cloud', error: err.message };
+        console.warn('Google Sheets sync error:', err);
+        return { synced: false, mode: 'cloud', error: err.message || 'Network/CORS error reaching Apps Script.' };
       }
     }
 
@@ -645,10 +675,13 @@
         const res = await syncToGoogleSheets({ action: 'forgotPin', email });
         openModal(`
           <div class="p-6 text-center space-y-3">
-            <div class="w-12 h-12 rounded-full bg-emerald-100 text-emerald-600 flex items-center justify-center mx-auto text-xl">✉️</div>
-            <h3 class="font-bold text-navy text-base">PIN Recovery Sent</h3>
-            <p class="text-xs text-slate-600">A request was sent via Google Sheets Sync to email your existing PIN to <strong>${escapeHtml(email)}</strong>.</p>
-            ${!res.synced ? '<p class="text-[11px] text-amber-700 bg-amber-50 p-2 rounded-lg">Note: Sync endpoint did not confirm JSON response. Verify your Apps Script doPost(e) deployment.</p>' : ''}
+            <div class="w-12 h-12 rounded-full ${res.synced ? 'bg-emerald-100 text-emerald-600' : 'bg-amber-100 text-amber-600'} flex items-center justify-center mx-auto text-xl">✉️</div>
+            <h3 class="font-bold text-navy text-base">${res.synced ? 'PIN Sent to Email' : 'Email Sync Issue'}</h3>
+            <p class="text-xs text-slate-600">
+              ${res.synced
+                ? `Your existing PIN has been emailed to <strong>${escapeHtml(email)}</strong>.`
+                : escapeHtml(res.error || 'Could not trigger email via Apps Script.')}
+            </p>
             <button type="button" onclick="closeModal()" class="w-full py-2.5 rounded-xl bg-navy text-white text-sm font-bold mt-2">Done</button>
           </div>
         `);
@@ -656,7 +689,7 @@
         openModal(`
           <div class="p-6 text-center space-y-3">
             <div class="w-12 h-12 rounded-full bg-teal-100 text-tealbrand flex items-center justify-center mx-auto text-xl">✉️</div>
-            <h3 class="font-bold text-navy text-base">PIN Dispatched (Preview / Local Mode)</h3>
+            <h3 class="font-bold text-navy text-base">PIN Dispatched (Local Mode)</h3>
             <p class="text-xs text-slate-600">Simulated email sent to <strong>${escapeHtml(email)}</strong>. Enable Google Sheets Sync in Admin Settings for live Gmail delivery.</p>
             <div class="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900">
               <div class="text-[10px] font-bold uppercase tracking-wider text-amber-700">Preview Email Content</div>
@@ -886,7 +919,7 @@
 
         await persistDoc('orders', orderId, payload);
 
-        await syncToGoogleSheets({
+        const syncRes = await syncToGoogleSheets({
           action: 'saveOrder',
           date: today,
           soId: state.session.soId,
@@ -896,7 +929,11 @@
           items: cleanItems
         });
 
-        showToast(`Saved ${dist.name}: ${totalQty} units (${formatINR(totalValue)})`);
+        if (syncRes.synced) {
+          showToast(`Saved & synced to Google Sheet! (${totalQty} u • ${formatINR(totalValue)})`);
+        } else {
+          showToast(`Saved on phone, NOT synced to Sheet: ${syncRes.error}`, 'warn');
+        }
       } catch (err) {
         console.error('Save order error:', err);
         showToast('Failed to save order. Please try again.', 'error');
@@ -1006,7 +1043,7 @@
           updatedAt: new Date().toISOString()
         });
 
-        await syncToGoogleSheets({
+        const syncRes = await syncToGoogleSheets({
           action: 'saveOrder',
           date: today,
           soId: so.id,
@@ -1017,7 +1054,11 @@
         });
 
         closeModal();
-        showToast(`Updated ${dist.name}: ${totalQty} units (${formatINR(totalValue)})`);
+        if (syncRes.synced) {
+          showToast(`Updated & synced to Sheet! (${totalQty} u • ${formatINR(totalValue)})`);
+        } else {
+          showToast(`Saved locally, NOT synced to Sheet: ${syncRes.error}`, 'warn');
+        }
       } catch (err) {
         console.error('Admin order edit error:', err);
         showToast('Failed to update order.', 'error');
@@ -1181,15 +1222,12 @@
       state.isSyncTesting = true;
       render();
       try {
-        const res = await fetch(state.settings.syncUrl.trim(), {
-          method: 'POST',
-          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-          body: JSON.stringify({ action: 'ping' })
-        });
-        if (res.ok) showToast('Connection successful! Apps Script endpoint reached.');
-        else showToast('Endpoint responded with status ' + res.status, 'warn');
-      } catch (err) {
-        showToast('Connection failed: ' + err.message, 'error');
+        const res = await syncToGoogleSheets({ action: 'ping' });
+        if (res.synced) {
+          showToast('Live Sync verified: ' + (res.data.message || 'Connected to Master Sheet!'));
+        } else {
+          showToast('Sync NOT working: ' + res.error, 'error');
+        }
       } finally {
         state.isSyncTesting = false;
         render();
@@ -1665,7 +1703,7 @@
                 <div id="soFooterTotals" class="text-sm font-extrabold text-navy">${totals.totalQty.toLocaleString('en-IN')} units • ${formatINR(totals.totalValue)}</div>
               </div>
               <button type="button" ${locked || state.isSaving ? 'disabled' : ''} onclick="saveDistributorOrder()" class="px-5 py-3 rounded-xl bg-tealbrand hover:bg-tealbrand-dark text-white font-bold text-sm shadow-md disabled:opacity-50">
-                ${state.isSaving ? 'Saving...' : (selectedSaved ? 'Update Order' : 'Save Order')}
+                ${state.isSaving ? 'Syncing...' : (selectedSaved ? 'Update Order' : 'Save Order')}
               </button>
             </div>
           </div>
