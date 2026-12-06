@@ -58,7 +58,7 @@
       </svg>
     </div>
     <h1 class="text-xl font-bold tracking-tight">English Oven</h1>
-    <p id="loadingText" class="text-sm text-slate-300 mt-1">Loading Daily Order Portal...</p>
+    <p id="loadingText" class="text-sm text-slate-300 mt-1">Syncing with Google Sheet...</p>
   </div>
 
   <!-- Toast Notification -->
@@ -78,25 +78,19 @@
 
   <!-- Application Script -->
   <script type="module">
-    import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
-    import { getAuth, signInAnonymously, signInWithCustomToken } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
-    import { getFirestore, doc, getDoc, setDoc, deleteDoc, onSnapshot, collection } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
-
     // =========================================================================
-    // 1. CONFIGURATION & GLOBAL STATE
+    // 1. CONFIGURATION & GLOBAL STATE (Google Sheet is Central Cloud Database)
     // =========================================================================
-    const appId = typeof __app_id !== 'undefined' ? __app_id : 'english-oven-portal';
-    const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : null;
-    const LOCAL_STORE_KEY = 'english_oven_portal_data_v3';
-
-    // Pre-configured Apps Script Web App URL so all team phones sync automatically
+    const LOCAL_STORE_KEY = 'english_oven_portal_cache_v4';
     const DEFAULT_SYNC_URL = "https://script.google.com/macros/s/AKfycbyUeeQ9DQgbuZnfuZiSrAFv6hlBxdBE2sWFjyr0-Qye2ER4RsCAsglR-hlvyPWeeXuLFQ/exec";
-
-    let db = null;
-    let useFirebase = false;
 
     const state = {
       ready: false,
+      cloudConnected: false,
+      lastSyncedAt: '',
+      syncErrorBanner: '',
+      isRefreshing: false,
+
       settings: {
         companyName: "English Oven",
         leaderName: "Mr. Anil Pilankar",
@@ -138,7 +132,7 @@
     };
 
     // =========================================================================
-    // 2. SEED DATA (Exact 31 SKUs, 4 SOs, 27 Allotted Distributors)
+    // 2. SEED FALLBACK DATA (Exact 31 SKUs, 4 SOs, 27 Allotted Distributors)
     // =========================================================================
     const SEED_SETTINGS = {
       companyName: "English Oven",
@@ -158,12 +152,10 @@
     ];
 
     const SEED_DISTRIBUTORS = [
-      // Prathamesh (4)
       { id: "dist-01", name: "C/O BIN SAEED Enterprises", soId: "prathamesh", active: true },
       { id: "dist-02", name: "K.G.N. NASEEM MILK SUPPLIER", soId: "prathamesh", active: true },
       { id: "dist-03", name: "OM SAI AGENCY", soId: "prathamesh", active: true },
       { id: "dist-04", name: "Z K bread supliers", soId: "prathamesh", active: true },
-      // Swapnil (11)
       { id: "dist-05", name: "Aarushi agency", soId: "swapnil", active: true },
       { id: "dist-06", name: "ARFA Enterprises", soId: "swapnil", active: true },
       { id: "dist-07", name: "ARIF AGENCY", soId: "swapnil", active: true },
@@ -175,7 +167,6 @@
       { id: "dist-13", name: "MITANSHU BREAD SUPPLY", soId: "swapnil", active: true },
       { id: "dist-14", name: "PANCHASHIL AGENCY", soId: "swapnil", active: true },
       { id: "dist-15", name: "S.K. ENTERPRISES", soId: "swapnil", active: true },
-      // Vikas (8)
       { id: "dist-16", name: "Adarsh coldrinks", soId: "vikas", active: true },
       { id: "dist-17", name: "AKHTYAR AGENCY(MUMBRA)", soId: "vikas", active: true },
       { id: "dist-18", name: "K G N SHOP", soId: "vikas", active: true },
@@ -184,7 +175,6 @@
       { id: "dist-21", name: "NASEEM ENTERPRISES", soId: "vikas", active: true },
       { id: "dist-22", name: "OMKAR DOODH DAIRY", soId: "vikas", active: true },
       { id: "dist-23", name: "Royal enterprises", soId: "vikas", active: true },
-      // Varad (4)
       { id: "dist-24", name: "LAXMI AGENCY", soId: "varad", active: true },
       { id: "dist-25", name: "M.K. ENTERPRISES (MR ZAFAR)", soId: "varad", active: true },
       { id: "dist-26", name: "SHIV DATTA SAI AGENCY (VIPIN)", soId: "varad", active: true },
@@ -248,7 +238,14 @@
       });
     }
 
-    // Manual freeze control ONLY — no automatic time cutoff lock
+    function getISTTimeShort() {
+      return new Date().toLocaleTimeString('en-IN', {
+        timeZone: 'Asia/Kolkata',
+        hour: '2-digit',
+        minute: '2-digit'
+      });
+    }
+
     function isOrdersLocked() {
       return !state.settings.allowEdits;
     }
@@ -277,7 +274,7 @@
       else if (type === 'warn') el.classList.add('bg-amber-600');
       else el.classList.add('bg-emerald-600');
       clearTimeout(toastTimer);
-      toastTimer = setTimeout(() => el.classList.add('hidden'), 4500);
+      toastTimer = setTimeout(() => el.classList.add('hidden'), 5000);
     }
 
     function openModal(html) {
@@ -290,17 +287,13 @@
     };
 
     // =========================================================================
-    // 4. STORAGE LAYER (Firebase Firestore with Seamless localStorage Fallback)
+    // 4. TWO-WAY GOOGLE SHEET LIVE DATABASE SYNC
     // =========================================================================
-    function colRef(name) {
-      return collection(db, 'artifacts', appId, 'public', 'data', name);
+    function isCloudSyncActive() {
+      return !!(state.settings.syncEnabled && state.settings.syncUrl && state.settings.syncUrl.trim().startsWith('http'));
     }
 
-    function docRef(colName, docId) {
-      return doc(db, 'artifacts', appId, 'public', 'data', colName, docId);
-    }
-
-    function saveLocalSnapshot() {
+    function saveLocalCache() {
       try {
         localStorage.setItem(LOCAL_STORE_KEY, JSON.stringify({
           settings: state.settings,
@@ -310,17 +303,16 @@
           orders: state.orders
         }));
       } catch (err) {
-        console.warn('localStorage save skipped:', err);
+        console.warn('Cache save skipped:', err);
       }
     }
 
-    function loadLocalSnapshot() {
+    function loadLocalCache() {
       try {
         const raw = localStorage.getItem(LOCAL_STORE_KEY);
         if (raw) {
           const parsed = JSON.parse(raw);
           const mergedSettings = { ...SEED_SETTINGS, ...(parsed.settings || {}) };
-          // Auto-fill default Sync URL if previously left blank
           if (!mergedSettings.syncUrl) {
             mergedSettings.syncUrl = DEFAULT_SYNC_URL;
             mergedSettings.syncEnabled = true;
@@ -330,138 +322,47 @@
           state.distributors = Array.isArray(parsed.distributors) && parsed.distributors.length ? parsed.distributors : [...SEED_DISTRIBUTORS];
           state.skus = Array.isArray(parsed.skus) && parsed.skus.length ? parsed.skus : [...SEED_SKUS];
           state.orders = Array.isArray(parsed.orders) ? parsed.orders : [];
-          saveLocalSnapshot();
           return;
         }
       } catch (err) {
-        console.warn('localStorage load failed, using seed data:', err);
+        console.warn('Cache load failed:', err);
       }
       state.settings = { ...SEED_SETTINGS };
       state.team = [...SEED_TEAM];
       state.distributors = [...SEED_DISTRIBUTORS];
       state.skus = [...SEED_SKUS];
       state.orders = [];
-      saveLocalSnapshot();
     }
 
-    async function persistDoc(colName, id, dataObj) {
-      if (useFirebase && db) {
-        await setDoc(docRef(colName, id), dataObj);
-      } else {
-        if (colName === 'settings') {
-          state.settings = { ...state.settings, ...dataObj };
-        } else {
-          const arr = state[colName];
-          const idx = arr.findIndex(item => item.id === id);
-          const record = { id, ...dataObj };
-          if (idx >= 0) arr[idx] = record;
-          else arr.push(record);
-        }
-        saveLocalSnapshot();
-        render();
+    function applyRemoteSnapshot(data) {
+      if (!data || data.ok !== true) return false;
+      if (data.settings) {
+        state.settings = {
+          ...state.settings,
+          ...data.settings,
+          syncUrl: state.settings.syncUrl || DEFAULT_SYNC_URL,
+          syncEnabled: state.settings.syncEnabled !== false
+        };
       }
+      if (Array.isArray(data.team) && data.team.length) state.team = data.team;
+      if (Array.isArray(data.distributors) && data.distributors.length) state.distributors = data.distributors;
+      if (Array.isArray(data.skus) && data.skus.length) state.skus = data.skus;
+      if (Array.isArray(data.orders)) state.orders = data.orders;
+
+      state.cloudConnected = true;
+      state.lastSyncedAt = getISTTimeShort();
+      state.syncErrorBanner = '';
+      saveLocalCache();
+      return true;
     }
 
-    async function removeDoc(colName, id) {
-      if (useFirebase && db) {
-        await deleteDoc(docRef(colName, id));
-      } else {
-        state[colName] = state[colName].filter(item => item.id !== id);
-        saveLocalSnapshot();
-        render();
-      }
-    }
-
-    async function initDataLayer() {
-      if (firebaseConfig && firebaseConfig.apiKey) {
-        try {
-          const fbApp = initializeApp(firebaseConfig);
-          const auth = getAuth(fbApp);
-          db = getFirestore(fbApp);
-
-          if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
-            await signInWithCustomToken(auth, __initial_auth_token);
-          } else {
-            await signInAnonymously(auth);
-          }
-
-          useFirebase = true;
-
-          // Seed Firestore once if settings/config does not exist
-          const cfgSnap = await getDoc(docRef('settings', 'config'));
-          if (!cfgSnap.exists()) {
-            await setDoc(docRef('settings', 'config'), SEED_SETTINGS);
-            for (const t of SEED_TEAM) await setDoc(docRef('team', t.id), t);
-            for (const d of SEED_DISTRIBUTORS) await setDoc(docRef('distributors', d.id), d);
-            for (const s of SEED_SKUS) await setDoc(docRef('skus', s.id), s);
-          }
-
-          // Real-time listeners
-          onSnapshot(docRef('settings', 'config'), (snap) => {
-            if (snap.exists()) {
-              const s = { ...SEED_SETTINGS, ...snap.data() };
-              if (!s.syncUrl) { s.syncUrl = DEFAULT_SYNC_URL; s.syncEnabled = true; }
-              state.settings = s;
-              render();
-            }
-          });
-
-          onSnapshot(colRef('team'), (snap) => {
-            state.team = snap.docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => a.name.localeCompare(b.name));
-            render();
-          });
-
-          onSnapshot(colRef('distributors'), (snap) => {
-            state.distributors = snap.docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => a.name.localeCompare(b.name));
-            render();
-          });
-
-          onSnapshot(colRef('skus'), (snap) => {
-            state.skus = snap.docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => (a.code || '').localeCompare(b.code || ''));
-            render();
-          });
-
-          onSnapshot(colRef('orders'), (snap) => {
-            state.orders = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-            render();
-          });
-
-          finishLoading();
-          return;
-        } catch (err) {
-          console.warn('Firebase unavailable, falling back to local storage:', err);
-          useFirebase = false;
-        }
-      }
-
-      // Standalone / Preview Fallback
-      loadLocalSnapshot();
-      finishLoading();
-    }
-
-    function finishLoading() {
-      state.ready = true;
-      const overlay = document.getElementById('loadingOverlay');
-      if (overlay) {
-        overlay.classList.add('opacity-0');
-        setTimeout(() => overlay.classList.add('hidden'), 260);
-      }
-      render();
-    }
-
-    // =========================================================================
-    // 5. GOOGLE SHEETS APPS SCRIPT LIVE SYNC (Strict JSON Verification)
-    // =========================================================================
-    function isCloudSyncActive() {
-      return !!(state.settings.syncEnabled && state.settings.syncUrl && state.settings.syncUrl.trim().startsWith('http'));
-    }
-
-    async function syncToGoogleSheets(payload) {
+    async function callAppsScript(payload) {
       if (!isCloudSyncActive()) {
-        return { synced: false, mode: 'local', error: 'Live Sync is turned OFF in Admin Settings.' };
+        return { ok: false, error: 'Live Sync is turned OFF in Admin Settings.' };
       }
+      const baseUrl = state.settings.syncUrl.trim();
       try {
-        const res = await fetch(state.settings.syncUrl.trim(), {
+        const res = await fetch(baseUrl, {
           method: 'POST',
           redirect: 'follow',
           headers: { 'Content-Type': 'text/plain;charset=utf-8' },
@@ -472,31 +373,64 @@
         try {
           data = JSON.parse(text);
         } catch (_) {
-          // Apps Script returns HTML when doPost(e) is missing or not deployed as a New Version
           return {
-            synced: false,
-            mode: 'cloud',
-            error: 'Apps Script did not return JSON. Make sure doPost(e) is pasted in Code.gs and deployed as a NEW version (Access: Anyone).'
+            ok: false,
+            error: 'Apps Script returned HTML instead of JSON. Open Extensions → Apps Script, paste the updated Code.gs, and click Deploy → Manage deployments → Edit → New version → Deploy.'
           };
         }
-        if (data && data.ok === true) {
-          return { synced: true, mode: 'cloud', data };
-        }
-        return {
-          synced: false,
-          mode: 'cloud',
-          error: (data && data.error) ? data.error : 'Apps Script returned an error.'
-        };
+        return data;
       } catch (err) {
-        console.warn('Google Sheets sync error:', err);
-        return { synced: false, mode: 'cloud', error: err.message || 'Network/CORS error reaching Apps Script.' };
+        return { ok: false, error: err.message || 'Network error connecting to Google Sheet.' };
       }
     }
 
+    window.pullFromGoogleSheet = async function(silent = false) {
+      if (!isCloudSyncActive()) return false;
+      if (!silent) {
+        state.isRefreshing = true;
+        render();
+      }
+      try {
+        const res = await callAppsScript({ action: 'getState' });
+        if (res && res.ok && applyRemoteSnapshot(res)) {
+          // If SO currently has a distributor open and is not actively editing, refresh draftQty
+          if (state.session && state.session.role === 'so' && state.selectedDistId && !state.isSaving) {
+            const today = getISTDateString();
+            const existing = state.orders.find(o => o.date === today && o.soId === state.session.soId && o.distId === state.selectedDistId);
+            if (existing && existing.items && Object.keys(state.draftQty).length === 0) {
+              state.draftQty = { ...existing.items };
+            }
+          }
+          if (!silent) showToast('Synced live data from Google Sheet!');
+          return true;
+        } else {
+          state.cloudConnected = false;
+          state.syncErrorBanner = (res && res.error) ? res.error : 'Unable to reach Google Sheet.';
+          if (!silent) showToast(state.syncErrorBanner, 'error');
+          return false;
+        }
+      } finally {
+        state.isRefreshing = false;
+        render();
+      }
+    };
+
+    async function initApp() {
+      loadLocalCache();
+      await window.pullFromGoogleSheet(true);
+      state.ready = true;
+      const overlay = document.getElementById('loadingOverlay');
+      if (overlay) {
+        overlay.classList.add('opacity-0');
+        setTimeout(() => overlay.classList.add('hidden'), 260);
+      }
+      render();
+    }
+
     // =========================================================================
-    // 6. AUTHENTICATION: EMAIL + 4-DIGIT PIN SETUP / LOGIN / FORGOT / CHANGE
+    // 5. AUTHENTICATION: EMAIL + 4-DIGIT PIN SETUP / LOGIN / FORGOT / CHANGE
     // =========================================================================
-    window.handleEmailContinue = function(e) {
+    window.handleEmailContinue = async function(e) {
       if (e && e.preventDefault) e.preventDefault();
       const email = state.loginEmail.trim().toLowerCase();
       state.loginError = '';
@@ -507,6 +441,11 @@
         state.loginError = 'Please enter your registered email address.';
         render();
         return;
+      }
+
+      // Pull fresh Sheet state on email submit so PINs & new team members are always current
+      if (isCloudSyncActive()) {
+        await window.pullFromGoogleSheet(true);
       }
 
       const leaderEmail = (state.settings.leaderEmail || '').trim().toLowerCase();
@@ -560,27 +499,26 @@
         return;
       }
 
-      try {
-        if (state.pendingUser.role === 'admin') {
-          await persistDoc('settings', 'config', { ...state.settings, adminPin: p1 });
-        } else {
-          const existing = state.team.find(t => t.id === state.pendingUser.id);
-          await persistDoc('team', state.pendingUser.id, { ...existing, pin: p1 });
-        }
+      if (state.pendingUser.role === 'admin') {
+        state.settings.adminPin = p1;
+      } else {
+        const idx = state.team.findIndex(t => t.id === state.pendingUser.id);
+        if (idx >= 0) state.team[idx].pin = p1;
+      }
+      saveLocalCache();
 
-        await syncToGoogleSheets({
-          action: 'updatePin',
-          role: state.pendingUser.role,
-          email: state.pendingUser.email,
-          pin: p1
-        });
+      const res = await callAppsScript({
+        action: 'updatePin',
+        role: state.pendingUser.role,
+        email: state.pendingUser.email,
+        pin: p1
+      });
 
-        completeLogin(state.pendingUser);
-        showToast('4-Digit PIN set! Welcome, ' + state.session.name);
-      } catch (err) {
-        console.error('PIN setup error:', err);
-        state.loginError = 'Could not save PIN. Please try again.';
-        render();
+      completeLogin(state.pendingUser);
+      if (res && res.ok) {
+        showToast('4-Digit PIN saved to Google Sheet! Welcome, ' + state.session.name);
+      } else {
+        showToast('PIN saved locally (Sheet sync warning: ' + (res.error || 'offline') + ')', 'warn');
       }
     };
 
@@ -663,42 +601,19 @@
     window.executeForgotPin = async function() {
       if (!state.pendingUser) return;
       const email = state.pendingUser.email;
-      let existingPin = state.pendingUser.pin;
-      if (state.pendingUser.role === 'admin') {
-        existingPin = String(state.settings.adminPin || '').trim();
-      } else {
-        const so = state.team.find(t => t.id === state.pendingUser.id);
-        if (so) existingPin = String(so.pin || '').trim();
-      }
-
-      if (isCloudSyncActive()) {
-        const res = await syncToGoogleSheets({ action: 'forgotPin', email });
-        openModal(`
-          <div class="p-6 text-center space-y-3">
-            <div class="w-12 h-12 rounded-full ${res.synced ? 'bg-emerald-100 text-emerald-600' : 'bg-amber-100 text-amber-600'} flex items-center justify-center mx-auto text-xl">✉️</div>
-            <h3 class="font-bold text-navy text-base">${res.synced ? 'PIN Sent to Email' : 'Email Sync Issue'}</h3>
-            <p class="text-xs text-slate-600">
-              ${res.synced
-                ? `Your existing PIN has been emailed to <strong>${escapeHtml(email)}</strong>.`
-                : escapeHtml(res.error || 'Could not trigger email via Apps Script.')}
-            </p>
-            <button type="button" onclick="closeModal()" class="w-full py-2.5 rounded-xl bg-navy text-white text-sm font-bold mt-2">Done</button>
-          </div>
-        `);
-      } else {
-        openModal(`
-          <div class="p-6 text-center space-y-3">
-            <div class="w-12 h-12 rounded-full bg-teal-100 text-tealbrand flex items-center justify-center mx-auto text-xl">✉️</div>
-            <h3 class="font-bold text-navy text-base">PIN Dispatched (Local Mode)</h3>
-            <p class="text-xs text-slate-600">Simulated email sent to <strong>${escapeHtml(email)}</strong>. Enable Google Sheets Sync in Admin Settings for live Gmail delivery.</p>
-            <div class="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900">
-              <div class="text-[10px] font-bold uppercase tracking-wider text-amber-700">Preview Email Content</div>
-              <div class="text-sm font-extrabold mt-1">Your Existing PIN: <span class="tracking-widest text-navy">${escapeHtml(existingPin)}</span></div>
-            </div>
-            <button type="button" onclick="closeModal()" class="w-full py-2.5 rounded-xl bg-navy text-white text-sm font-bold mt-2">Got It</button>
-          </div>
-        `);
-      }
+      const res = await callAppsScript({ action: 'forgotPin', email });
+      openModal(`
+        <div class="p-6 text-center space-y-3">
+          <div class="w-12 h-12 rounded-full ${res && res.ok ? 'bg-emerald-100 text-emerald-600' : 'bg-amber-100 text-amber-600'} flex items-center justify-center mx-auto text-xl">✉️</div>
+          <h3 class="font-bold text-navy text-base">${res && res.ok ? 'PIN Sent to Email' : 'Email Sync Issue'}</h3>
+          <p class="text-xs text-slate-600">
+            ${res && res.ok
+              ? `Your existing PIN has been emailed to <strong>${escapeHtml(email)}</strong>.`
+              : escapeHtml((res && res.error) || 'Could not trigger email via Apps Script.')}
+          </p>
+          <button type="button" onclick="closeModal()" class="w-full py-2.5 rounded-xl bg-navy text-white text-sm font-bold mt-2">Done</button>
+        </div>
+      `);
     };
 
     window.openSOChangePinModal = function() {
@@ -745,42 +660,39 @@
         return;
       }
 
-      try {
-        if (role === 'admin') {
-          if (cur !== String(state.settings.adminPin || '').trim()) {
-            showToast('Current Admin PIN is incorrect.', 'error');
-            return;
-          }
-          await persistDoc('settings', 'config', { ...state.settings, adminPin: nw });
-          await syncToGoogleSheets({ action: 'updatePin', role: 'admin', email: state.session.email, pin: nw });
-          f.reset();
-          showToast('Admin PIN updated successfully!');
-        } else {
-          const so = state.team.find(t => t.id === state.session.soId);
-          if (!so || cur !== String(so.pin || '').trim()) {
-            showToast('Current PIN is incorrect.', 'error');
-            return;
-          }
-          await persistDoc('team', so.id, { ...so, pin: nw });
-          await syncToGoogleSheets({ action: 'updatePin', role: 'so', email: so.email, pin: nw });
-          closeModal();
-          showToast('Your PIN has been updated!');
+      if (role === 'admin') {
+        if (cur !== String(state.settings.adminPin || '').trim()) {
+          showToast('Current Admin PIN is incorrect.', 'error');
+          return;
         }
-      } catch (err) {
-        showToast('Failed to update PIN.', 'error');
+        state.settings.adminPin = nw;
+        saveLocalCache();
+        const res = await callAppsScript({ action: 'updatePin', role: 'admin', email: state.session.email, pin: nw });
+        f.reset();
+        showToast(res && res.ok ? 'Admin PIN updated & synced!' : 'Admin PIN updated locally', res && res.ok ? 'success' : 'warn');
+      } else {
+        const idx = state.team.findIndex(t => t.id === state.session.soId);
+        if (idx < 0 || cur !== String(state.team[idx].pin || '').trim()) {
+          showToast('Current PIN is incorrect.', 'error');
+          return;
+        }
+        state.team[idx].pin = nw;
+        saveLocalCache();
+        const res = await callAppsScript({ action: 'updatePin', role: 'so', email: state.team[idx].email, pin: nw });
+        closeModal();
+        showToast(res && res.ok ? 'Your PIN has been updated & synced!' : 'PIN updated locally', res && res.ok ? 'success' : 'warn');
       }
+      render();
     };
 
     window.resetMemberPin = async function(soId) {
-      const so = state.team.find(t => t.id === soId);
-      if (!so) return;
-      try {
-        await persistDoc('team', so.id, { ...so, pin: '' });
-        await syncToGoogleSheets({ action: 'updatePin', role: 'so', email: so.email, pin: '' });
-        showToast(`${so.name}'s PIN reset — will create new PIN on next login`, 'warn');
-      } catch (err) {
-        showToast('Failed to reset PIN', 'error');
-      }
+      const idx = state.team.findIndex(t => t.id === soId);
+      if (idx < 0) return;
+      state.team[idx].pin = '';
+      saveLocalCache();
+      render();
+      const res = await callAppsScript({ action: 'updatePin', role: 'so', email: state.team[idx].email, pin: '' });
+      showToast(res && res.ok ? `${state.team[idx].name}'s PIN reset in Google Sheet` : `${state.team[idx].name}'s PIN reset locally`, 'warn');
     };
 
     window.handleSignOut = function() {
@@ -797,7 +709,7 @@
     };
 
     // =========================================================================
-    // 7. SALES OFFICER ORDER ENTRY ACTIONS
+    // 6. SALES OFFICER ORDER ENTRY ACTIONS
     // =========================================================================
     function getTodayOrders() {
       const today = getISTDateString();
@@ -906,6 +818,7 @@
         }
 
         const payload = {
+          id: orderId,
           date: today,
           soId: state.session.soId,
           soName: state.session.name,
@@ -917,9 +830,14 @@
           updatedAt: new Date().toISOString()
         };
 
-        await persistDoc('orders', orderId, payload);
+        // Update local cache immediately
+        const oIdx = state.orders.findIndex(o => o.id === orderId);
+        if (oIdx >= 0) state.orders[oIdx] = payload;
+        else state.orders.push(payload);
+        saveLocalCache();
 
-        const syncRes = await syncToGoogleSheets({
+        // Push directly to Google Sheet
+        const res = await callAppsScript({
           action: 'saveOrder',
           date: today,
           soId: state.session.soId,
@@ -929,14 +847,16 @@
           items: cleanItems
         });
 
-        if (syncRes.synced) {
+        if (res && res.ok) {
+          state.cloudConnected = true;
+          state.lastSyncedAt = getISTTimeShort();
+          state.syncErrorBanner = '';
           showToast(`Saved & synced to Google Sheet! (${totalQty} u • ${formatINR(totalValue)})`);
         } else {
-          showToast(`Saved on phone, NOT synced to Sheet: ${syncRes.error}`, 'warn');
+          state.cloudConnected = false;
+          state.syncErrorBanner = (res && res.error) ? res.error : 'Order did not reach Google Sheet.';
+          showToast(`NOT synced to Google Sheet: ${state.syncErrorBanner}`, 'error');
         }
-      } catch (err) {
-        console.error('Save order error:', err);
-        showToast('Failed to save order. Please try again.', 'error');
       } finally {
         state.isSaving = false;
         render();
@@ -944,7 +864,7 @@
     };
 
     // =========================================================================
-    // 8. ADMIN DIRECT ORDER EDITOR (Edit Any Distributor Anytime, Even When Frozen)
+    // 7. ADMIN DIRECT ORDER EDITOR
     // =========================================================================
     window.openAdminEditOrderModal = function(soId, distId) {
       const so = state.team.find(t => t.id === soId);
@@ -1030,43 +950,51 @@
         }
       }
 
-      try {
-        await persistDoc('orders', orderId, {
-          date: today,
-          soId: so.id,
-          soName: so.name,
-          distId: dist.id,
-          distName: dist.name,
-          items: cleanItems,
-          totalQty,
-          totalValue: Math.round(totalValue * 100) / 100,
-          updatedAt: new Date().toISOString()
-        });
+      const payload = {
+        id: orderId,
+        date: today,
+        soId: so.id,
+        soName: so.name,
+        distId: dist.id,
+        distName: dist.name,
+        items: cleanItems,
+        totalQty,
+        totalValue: Math.round(totalValue * 100) / 100,
+        updatedAt: new Date().toISOString()
+      };
 
-        const syncRes = await syncToGoogleSheets({
-          action: 'saveOrder',
-          date: today,
-          soId: so.id,
-          soName: so.name,
-          distId: dist.id,
-          distName: dist.name,
-          items: cleanItems
-        });
+      const oIdx = state.orders.findIndex(o => o.id === orderId);
+      if (oIdx >= 0) state.orders[oIdx] = payload;
+      else state.orders.push(payload);
+      saveLocalCache();
+      closeModal();
+      render();
 
-        closeModal();
-        if (syncRes.synced) {
-          showToast(`Updated & synced to Sheet! (${totalQty} u • ${formatINR(totalValue)})`);
-        } else {
-          showToast(`Saved locally, NOT synced to Sheet: ${syncRes.error}`, 'warn');
-        }
-      } catch (err) {
-        console.error('Admin order edit error:', err);
-        showToast('Failed to update order.', 'error');
+      const res = await callAppsScript({
+        action: 'saveOrder',
+        date: today,
+        soId: so.id,
+        soName: so.name,
+        distId: dist.id,
+        distName: dist.name,
+        items: cleanItems
+      });
+
+      if (res && res.ok) {
+        state.cloudConnected = true;
+        state.lastSyncedAt = getISTTimeShort();
+        state.syncErrorBanner = '';
+        showToast(`Updated & synced to Sheet! (${totalQty} u • ${formatINR(totalValue)})`);
+      } else {
+        state.cloudConnected = false;
+        state.syncErrorBanner = (res && res.error) ? res.error : 'Not synced to Google Sheet.';
+        showToast(`NOT synced to Sheet: ${state.syncErrorBanner}`, 'error');
       }
+      render();
     };
 
     // =========================================================================
-    // 9. EXCEL (.xlsx) EXPORTS (SO Individual & Admin Master Collated)
+    // 8. EXCEL (.xlsx) EXPORTS
     // =========================================================================
     window.exportSOExcel = function() {
       if (!state.session || typeof XLSX === 'undefined') {
@@ -1121,7 +1049,6 @@
 
       const wb = XLSX.utils.book_new();
 
-      // Sheet 1: Daily Master Summary
       const mHeader = ['SKU Code', 'Product Name', 'Category', 'Rate (₹)', ...activeSOs.map(s => s.name), 'COLLECTIVE VOL', 'DAILY TARGET', '% ACHIEVED', 'COLLECTIVE VALUE (₹)'];
       const mRows = [mHeader];
       let totVol = 0, totTgt = 0, totVal = 0;
@@ -1146,7 +1073,6 @@
 
       XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(mRows), 'Daily Master Summary');
 
-      // Individual SO Tabs
       for (const so of activeSOs) {
         const dists = state.distributors.filter(d => d.soId === so.id && d.active !== false);
         const soOrders = todayOrders.filter(o => o.soId === so.id);
@@ -1168,49 +1094,53 @@
     };
 
     // =========================================================================
-    // 10. ADMIN ACTIONS (FREEZE, SETTINGS, SYNC, CRUD MASTERS)
+    // 9. ADMIN ACTIONS (FREEZE, SETTINGS, SYNC, CRUD MASTERS)
     // =========================================================================
     window.toggleAdminFreeze = async function() {
       const nextAllow = !state.settings.allowEdits;
-      try {
-        await persistDoc('settings', 'config', { ...state.settings, allowEdits: nextAllow });
-        showToast(nextAllow ? 'Order submissions re-opened!' : 'Order submissions frozen by Admin', nextAllow ? 'success' : 'warn');
-      } catch (err) {
-        showToast('Failed to toggle freeze status', 'error');
-      }
+      state.settings.allowEdits = nextAllow;
+      saveLocalCache();
+      render();
+      const res = await callAppsScript({ action: 'saveSettings', allowEdits: nextAllow });
+      showToast(
+        res && res.ok
+          ? (nextAllow ? 'Order submissions re-opened in Sheet!' : 'Order submissions frozen across all phones!')
+          : 'Updated locally (Sheet sync pending)',
+        nextAllow ? 'success' : 'warn'
+      );
     };
 
     window.saveAdminSettings = async function(e) {
       e.preventDefault();
       const form = e.target;
-      const updated = {
-        ...state.settings,
-        companyName: form.companyName.value.trim() || 'English Oven',
-        leaderName: form.leaderName.value.trim() || 'Admin Manager',
-        leaderEmail: form.leaderEmail.value.trim().toLowerCase(),
-        allowEdits: form.allowEdits.checked
-      };
-      try {
-        await persistDoc('settings', 'config', updated);
-        showToast('System settings saved!');
-      } catch (err) {
-        showToast('Error saving settings', 'error');
-      }
+      state.settings.companyName = form.companyName.value.trim() || 'English Oven';
+      state.settings.leaderName = form.leaderName.value.trim() || 'Admin Manager';
+      state.settings.leaderEmail = form.leaderEmail.value.trim().toLowerCase();
+      state.settings.allowEdits = form.allowEdits.checked;
+      saveLocalCache();
+      render();
+
+      const res = await callAppsScript({
+        action: 'saveSettings',
+        companyName: state.settings.companyName,
+        leaderName: state.settings.leaderName,
+        leaderEmail: state.settings.leaderEmail,
+        allowEdits: state.settings.allowEdits
+      });
+      showToast(res && res.ok ? 'System settings saved & synced to Google Sheet!' : 'Settings saved locally', res && res.ok ? 'success' : 'warn');
     };
 
     window.saveSyncSettings = async function(e) {
       e.preventDefault();
       const f = e.target;
-      const updated = {
-        ...state.settings,
-        syncUrl: f.syncUrl.value.trim(),
-        syncEnabled: f.syncEnabled.checked
-      };
-      try {
-        await persistDoc('settings', 'config', updated);
-        showToast(updated.syncEnabled ? 'Google Sheets Live Sync enabled!' : 'Sync config saved (Local Mode)');
-      } catch (err) {
-        showToast('Error saving sync config', 'error');
+      state.settings.syncUrl = f.syncUrl.value.trim();
+      state.settings.syncEnabled = f.syncEnabled.checked;
+      saveLocalCache();
+      render();
+      if (state.settings.syncEnabled) {
+        await window.pullFromGoogleSheet(false);
+      } else {
+        showToast('Sync config saved (Offline Mode)');
       }
     };
 
@@ -1222,11 +1152,13 @@
       state.isSyncTesting = true;
       render();
       try {
-        const res = await syncToGoogleSheets({ action: 'ping' });
-        if (res.synced) {
-          showToast('Live Sync verified: ' + (res.data.message || 'Connected to Master Sheet!'));
+        const res = await callAppsScript({ action: 'getState' });
+        if (res && res.ok && applyRemoteSnapshot(res)) {
+          showToast('Live Sync verified: ' + (res.message || 'Connected to Master Sheet!'));
         } else {
-          showToast('Sync NOT working: ' + res.error, 'error');
+          state.cloudConnected = false;
+          state.syncErrorBanner = (res && res.error) ? res.error : 'Failed to connect.';
+          showToast('Sync NOT working: ' + state.syncErrorBanner, 'error');
         }
       } finally {
         state.isSyncTesting = false;
@@ -1282,21 +1214,25 @@
     window.saveSkuModal = async function(e, existingId) {
       e.preventDefault();
       const f = e.target;
-      const id = existingId || ('sku_' + Date.now());
-      try {
-        await persistDoc('skus', id, {
-          code: f.code.value.trim(),
-          name: f.name.value.trim(),
-          category: f.category.value.trim() || 'General',
-          rate: parseFloat(f.rate.value) || 0,
-          defaultTarget: parseInt(f.defaultTarget.value, 10) || 0,
-          active: f.active.checked
-        });
-        closeModal();
-        showToast(existingId ? 'SKU updated' : 'SKU added');
-      } catch (err) {
-        showToast('Failed to save SKU', 'error');
-      }
+      const code = f.code.value.trim();
+      const id = existingId || code.toLowerCase();
+      const record = {
+        id,
+        code,
+        name: f.name.value.trim(),
+        category: f.category.value.trim() || 'General',
+        rate: parseFloat(f.rate.value) || 0,
+        defaultTarget: parseInt(f.defaultTarget.value, 10) || 0,
+        active: f.active.checked
+      };
+      const idx = state.skus.findIndex(s => s.id === id);
+      if (idx >= 0) state.skus[idx] = record;
+      else state.skus.push(record);
+      saveLocalCache();
+      closeModal();
+      render();
+      const res = await callAppsScript({ action: 'saveMaster', kind: 'skus', record });
+      showToast(res && res.ok ? 'SKU saved & synced to Google Sheet!' : 'SKU saved locally');
     };
 
     // --- Distributor Modal CRUD ---
@@ -1332,18 +1268,21 @@
     window.saveDistModal = async function(e, existingId) {
       e.preventDefault();
       const f = e.target;
-      const id = existingId || ('dist_' + Date.now());
-      try {
-        await persistDoc('distributors', id, {
-          name: f.name.value.trim(),
-          soId: f.soId.value,
-          active: f.active.checked
-        });
-        closeModal();
-        showToast(existingId ? 'Distributor updated' : 'Distributor added');
-      } catch (err) {
-        showToast('Failed to save distributor', 'error');
-      }
+      const id = existingId || ('dist-' + String(state.distributors.length + 1).padStart(2, '0'));
+      const record = {
+        id,
+        name: f.name.value.trim(),
+        soId: f.soId.value,
+        active: f.active.checked
+      };
+      const idx = state.distributors.findIndex(d => d.id === id);
+      if (idx >= 0) state.distributors[idx] = record;
+      else state.distributors.push(record);
+      saveLocalCache();
+      closeModal();
+      render();
+      const res = await callAppsScript({ action: 'saveMaster', kind: 'distributors', record });
+      showToast(res && res.ok ? 'Distributor saved & synced to Google Sheet!' : 'Distributor saved locally');
     };
 
     // --- Team Member Modal CRUD ---
@@ -1381,18 +1320,21 @@
       const name = f.name.value.trim();
       const id = existingId || name.toLowerCase().replace(/[^a-z0-9]/g, '') || ('so_' + Date.now());
       const existing = existingId ? state.team.find(t => t.id === existingId) : null;
-      try {
-        await persistDoc('team', id, {
-          name,
-          email: f.email.value.trim().toLowerCase(),
-          pin: existing ? (existing.pin || '') : '',
-          active: f.active.checked
-        });
-        closeModal();
-        showToast(existingId ? 'Team member updated' : 'Team member added');
-      } catch (err) {
-        showToast('Failed to save team member', 'error');
-      }
+      const record = {
+        id,
+        name,
+        email: f.email.value.trim().toLowerCase(),
+        pin: existing ? (existing.pin || '') : '',
+        active: f.active.checked
+      };
+      const idx = state.team.findIndex(t => t.id === id);
+      if (idx >= 0) state.team[idx] = record;
+      else state.team.push(record);
+      saveLocalCache();
+      closeModal();
+      render();
+      const res = await callAppsScript({ action: 'saveMaster', kind: 'team', record });
+      showToast(res && res.ok ? 'Team member saved & synced to Google Sheet!' : 'Team member saved locally');
     };
 
     // --- Delete Confirmation Modal ---
@@ -1413,17 +1355,18 @@
     };
 
     window.executeDelete = async function(colName, id) {
-      try {
-        await removeDoc(colName, id);
-        closeModal();
-        showToast('Deleted successfully', 'warn');
-      } catch (err) {
-        showToast('Failed to delete', 'error');
-      }
+      const rec = state[colName] ? state[colName].find(item => item.id === id) : null;
+      const key = (colName === 'skus' && rec) ? rec.code : id;
+      state[colName] = state[colName].filter(item => item.id !== id);
+      saveLocalCache();
+      closeModal();
+      render();
+      await callAppsScript({ action: 'deleteMaster', kind: colName, key });
+      showToast('Deleted & synced', 'warn');
     };
 
     // =========================================================================
-    // 11. UI RENDERING
+    // 10. UI RENDERING
     // =========================================================================
     function render() {
       if (!state.ready) return;
@@ -1435,6 +1378,16 @@
       } else {
         root.innerHTML = renderSOView();
       }
+    }
+
+    function renderSyncBannerHtml() {
+      if (!state.syncErrorBanner) return '';
+      return `
+        <div class="p-3 rounded-2xl bg-red-50 border border-red-200 text-xs text-red-800 space-y-1">
+          <div class="font-bold">⚠️ Google Sheet Sync Warning</div>
+          <div>${escapeHtml(state.syncErrorBanner)}</div>
+        </div>
+      `;
     }
 
     // --- A. LOGIN VIEW ---
@@ -1456,7 +1409,9 @@
               <div class="mt-3 inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-white/10 text-[11px] text-slate-200">
                 <span>${getISTDisplayDate()}</span>
                 <span>•</span>
-                <span>${state.settings.allowEdits ? 'Orders Open' : 'Orders Frozen'}</span>
+                <span class="${state.cloudConnected ? 'text-emerald-300 font-bold' : 'text-amber-300 font-bold'}">
+                  ${state.cloudConnected ? '● Sheet Connected' : '● Sheet Offline'}
+                </span>
               </div>
             </div>
 
@@ -1532,7 +1487,7 @@
             <!-- Quick Login Directory -->
             <div class="border-t border-slate-100 bg-slate-50/70 px-6 py-4">
               <button type="button" onclick="window._toggleDirectory()" class="w-full flex items-center justify-between text-xs font-semibold text-slate-500 hover:text-navy">
-                <span>Quick Login Directory (Demo / Setup)</span>
+                <span>Quick Login Directory</span>
                 <span>${state.showDirectory ? '▲' : '▼'}</span>
               </button>
               ${state.showDirectory ? `
@@ -1542,7 +1497,7 @@
                       <div class="text-xs font-bold text-navy">${escapeHtml(state.settings.leaderName)}</div>
                       <div class="text-[11px] text-slate-500">${escapeHtml(state.settings.leaderEmail)}</div>
                     </div>
-                    <span class="px-2 py-0.5 rounded-md bg-navy text-white text-[10px] font-bold">Admin • PIN ${escapeHtml(state.settings.adminPin || 'Unset')}</span>
+                    <span class="px-2 py-0.5 rounded-md bg-navy text-white text-[10px] font-bold">Admin</span>
                   </button>
                   ${state.team.filter(t => t.active !== false).map(t => `
                     <button type="button" onclick="quickFillLogin('${escapeHtml(t.email)}')" class="w-full text-left px-3 py-2.5 rounded-xl bg-white border border-slate-200 hover:border-tealbrand flex items-center justify-between">
@@ -1551,7 +1506,7 @@
                         <div class="text-[11px] text-slate-500">${escapeHtml(t.email)}</div>
                       </div>
                       <span class="px-2 py-0.5 rounded-md text-[10px] font-bold ${t.pin ? 'bg-teal-50 text-tealbrand' : 'bg-amber-100 text-amber-800'}">
-                        ${t.pin ? 'PIN: ' + escapeHtml(t.pin) : '1st Login (Set PIN)'}
+                        ${t.pin ? 'PIN Set' : '1st Login (Set PIN)'}
                       </span>
                     </button>
                   `).join('')}
@@ -1595,22 +1550,25 @@
               <div class="flex items-center gap-1.5 flex-wrap">
                 <h1 class="text-base font-extrabold truncate">${escapeHtml(state.settings.companyName)}</h1>
                 <span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${locked ? 'bg-red-500/20 text-red-200 border border-red-400/40' : 'bg-emerald-500/20 text-emerald-200 border border-emerald-400/40'}">
-                  ${locked ? 'Frozen by Admin' : 'Orders Open'}
+                  ${locked ? 'Frozen' : 'Open'}
                 </span>
-                <span class="px-1.5 py-0.5 rounded-full text-[9px] font-bold ${isCloudSyncActive() ? 'bg-teal-400/20 text-teal-200' : 'bg-white/10 text-slate-300'}">
-                  ${isCloudSyncActive() ? '● Cloud Sync' : '● Local Mode'}
+                <span class="px-1.5 py-0.5 rounded-full text-[9px] font-bold ${state.cloudConnected ? 'bg-teal-400/20 text-teal-200' : 'bg-red-500/30 text-red-200'}">
+                  ${state.cloudConnected ? '● Sheet Synced' : '● Offline'}
                 </span>
               </div>
               <p class="text-xs text-slate-300 mt-0.5">${escapeHtml(state.session.name)} • ${getISTDisplayDate()}</p>
             </div>
             <div class="flex items-center gap-1.5 shrink-0">
-              <button type="button" onclick="openSOChangePinModal()" class="px-2.5 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-semibold">⚙️ PIN</button>
-              <button type="button" onclick="handleSignOut()" class="px-3 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-semibold">Sign Out</button>
+              <button type="button" onclick="pullFromGoogleSheet(false)" ${state.isRefreshing ? 'disabled' : ''} class="px-2.5 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-semibold">${state.isRefreshing ? '...' : '↻'}</button>
+              <button type="button" onclick="openSOChangePinModal()" class="px-2.5 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-semibold">PIN</button>
+              <button type="button" onclick="handleSignOut()" class="px-2.5 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-semibold">Exit</button>
             </div>
           </div>
         </header>
 
         <main class="flex-1 px-4 pt-4 pb-32 space-y-3">
+          ${renderSyncBannerHtml()}
+
           ${locked ? `
             <div class="p-3.5 rounded-2xl bg-red-50 border border-red-200 text-xs font-semibold text-red-700">
               Orders are currently frozen by Admin. View-only mode is active until Admin re-opens edits.
@@ -1734,17 +1692,24 @@
               <div class="flex items-center gap-1.5 flex-wrap">
                 <h1 class="text-base font-extrabold truncate">${escapeHtml(state.settings.companyName)}</h1>
                 <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-400/20 text-amber-200 border border-amber-400/40">ADMIN</span>
-                <span class="px-1.5 py-0.5 rounded-full text-[9px] font-bold ${isCloudSyncActive() ? 'bg-teal-400/20 text-teal-200' : 'bg-white/10 text-slate-300'}">
-                  ${isCloudSyncActive() ? '● Cloud Sync' : '● Local Mode'}
+                <span class="px-1.5 py-0.5 rounded-full text-[9px] font-bold ${state.cloudConnected ? 'bg-teal-400/20 text-teal-200' : 'bg-red-500/30 text-red-200'}">
+                  ${state.cloudConnected ? '● Sheet Live' : '● Offline'}
                 </span>
               </div>
-              <p class="text-xs text-slate-300 mt-0.5">${getISTDisplayDate()} • ${state.settings.allowEdits ? 'Accepting Orders' : 'Edits Frozen'}</p>
+              <p class="text-xs text-slate-300 mt-0.5">${getISTDisplayDate()}${state.lastSyncedAt ? ' • Synced ' + state.lastSyncedAt : ''}</p>
             </div>
-            <button type="button" onclick="handleSignOut()" class="px-3 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-semibold shrink-0">Sign Out</button>
+            <div class="flex items-center gap-1.5 shrink-0">
+              <button type="button" onclick="pullFromGoogleSheet(false)" ${state.isRefreshing ? 'disabled' : ''} class="px-3 py-2 rounded-xl bg-tealbrand hover:bg-tealbrand-dark text-xs font-bold">
+                ${state.isRefreshing ? 'Syncing...' : '↻ Sync'}
+              </button>
+              <button type="button" onclick="handleSignOut()" class="px-2.5 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-semibold">Exit</button>
+            </div>
           </div>
         </header>
 
         <main class="flex-1 px-4 py-4 space-y-4 pb-12">
+          ${renderSyncBannerHtml()}
+
           <!-- KPI Grid -->
           <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
             <div class="bg-white rounded-2xl p-3 border border-slate-200/80 border-t-4 border-t-tealbrand">
@@ -2043,11 +2008,11 @@
           <form onsubmit="saveSyncSettings(event)" class="bg-white rounded-2xl p-5 border border-slate-200/80 shadow-xs space-y-3.5">
             <div class="flex items-center justify-between border-b border-slate-100 pb-2">
               <h2 class="text-sm font-extrabold text-navy">Google Sheets Sync (Apps Script API)</h2>
-              <span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${isCloudSyncActive() ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-100 text-slate-500'}">
-                ${isCloudSyncActive() ? 'Active' : 'Local Mode'}
+              <span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${state.cloudConnected ? 'bg-emerald-100 text-emerald-700' : 'bg-red-100 text-red-700'}">
+                ${state.cloudConnected ? 'Connected' : 'Disconnected'}
               </span>
             </div>
-            <p class="text-xs text-slate-500">Paste your deployed Google Apps Script <code class="bg-slate-100 px-1 rounded">/exec</code> URL to mirror daily orders, PIN updates, and Forgot PIN emails directly to your Master Google Sheet.</p>
+            <p class="text-xs text-slate-500">Your Google Sheet acts as the central database across all team phones. Make sure <code class="bg-slate-100 px-1 rounded">Code.gs</code> is deployed as a New Version.</p>
             <div>
               <label class="block text-xs font-semibold text-slate-600 mb-1">Apps Script Web App URL</label>
               <input name="syncUrl" type="url" value="${escapeHtml(s.syncUrl || '')}" placeholder="https://script.google.com/macros/s/.../exec" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-xs outline-none focus:ring-2 focus:ring-tealbrand" />
@@ -2068,7 +2033,7 @@
     }
 
     // Boot Application
-    initDataLayer();
+    initApp();
   </script>
 </body>
 </html>
